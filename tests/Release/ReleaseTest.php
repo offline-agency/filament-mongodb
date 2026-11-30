@@ -69,6 +69,12 @@ describe('plan', function () {
         expect($code)->toBe(1)->and($err)->toContain('::error::Conflicting release labels (release:major, release:patch): keep exactly one');
     });
 
+    it('releases a pull request from a fork like any other, by its merge commit', function () {
+        [$code, $out] = runRelease(['plan', '--event', prEvent(['head' => ['sha' => str_repeat('f', 40), 'repo' => ['fork' => true, 'full_name' => 'someone/filament-mongodb']]])]);
+
+        expect($code)->toBe(0)->and($out)->toBe("release=true\nbump=patch\nsha=".str_repeat('a', 40)."\n");
+    });
+
     it('refuses an event that is not a pull request', function () {
         $file = tempnam(sys_get_temp_dir(), 'event');
         file_put_contents($file, '{"push": {}}');
@@ -301,6 +307,21 @@ describe('releases in merge order', function () {
         recordCi($repo, $a);
 
         expect(reconcile($repo)[1])->toBe("v0.1.0={$a} #51\n");
+    });
+
+    it('recovers a merge whose event was missed with a dispatch for its sha', function () {
+        $repo = releaseHistory();
+        $missed = mergePullRequest($repo, 71); // no CI recorded: the pull_request_target event never arrived
+        $later = mergePullRequest($repo, 72);
+        recordCi($repo, $later);
+
+        [, $out] = reconcile($repo);
+        expect($out)->toBe("blocked=#71 {$missed}: CI on the merge commit has not reported yet. This and every later merge wait: re-run the release workflow of that pull request (or run it with workflow_dispatch and this sha) once CI succeeds.\n")
+            ->and(remoteTags($repo))->toHaveCount(1);
+
+        // workflow_dispatch with sha: CI runs on it, record, then reconcile
+        recordCi($repo, $missed);
+        expect(reconcile($repo)[1])->toBe("v0.1.1={$missed} #71\nv0.1.2={$later} #72\n");
     });
 
     it('lists what it would release without writing', function () {

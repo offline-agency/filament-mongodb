@@ -13,11 +13,13 @@ The package is tested against exactly one combination. The CI runs it on every p
 | --- | --- |
 | PHP | 8.4, 8.5 (package); 8.6 (blog consumer) |
 | Laravel | 13.44 (lock), 12.74 (CI matrix) |
-| Filament | 5.12.1 (lock), 5.12.2 (consumers) |
+| Filament | 5.12.1 (lock and declared minimum), latest 5.x (standard consumer) |
 | Livewire | 4.4.10 |
 | mongodb/laravel-mongodb | 5.12.2, `ext-mongodb` 2.5 |
 | offline-agency/laravel-mongo-auto-sync | `dev-develop` at `2f7ce7aed0d8ee152ac1e29fe2757b74f2ee3166` |
 | MongoDB server | 8.0 |
+
+Composer requires `filament/filament: ^5.12.1`. Every earlier 5.x release is affected by the Filament security advisories of 28 November 2026 (among them a mounted action authorization bypass), and Composer refuses to install those releases by default. The standard consumer runs on 5.12.1 and on the latest 5.x release, and checks that 5.12.0 is rejected by the constraint itself.
 
 Anything outside this table is untested. The release notes name the exact Auto Sync commit of each release, and `manifest.json` attached to each release lists every resolved version.
 
@@ -79,7 +81,17 @@ public static function table(Table $table): Table
 - it uses the same word splitting and OR between columns;
 - it skips hidden and non-searchable columns;
 - a column's own `searchable(query: ...)` is kept;
-- `relation.field` searches embedded relationships in place and referenced relationships with `whereHas`.
+- the search term is matched literally: regular expression metacharacters (`.`, `*`, `(`…) are escaped.
+
+Column paths, resolved with Filament's own relationship detection (`getRelationshipName()`):
+
+| Column | Query |
+| --- | --- |
+| `title` | the field |
+| `metadata.city` (a raw sub-document, no relationship method) | the full dotted path in the document |
+| `categories.name` (embedded relationship) | the path inside the stored copies |
+| `author.name` (referenced relationship) | `whereHas('author', …)` on `name` |
+| `author.company.name` (chain of referenced relationships) | nested `whereHas('author.company', …)` on `name` |
 
 ## Sync path: Article / Category
 
@@ -202,21 +214,34 @@ The traits override only `handleRecordCreation()` and `handleRecordUpdate()`. Th
 - **Omitted key.** A field or relationship absent from the form state (another page, a hidden or non-dehydrated field) is kept as stored. Its target copies are still refreshed.
 - **Unchanged.** Sending the same ids keeps the links.
 - **Explicit clear.** `[]`, `null` or `''` clears the relationship and removes the copies.
-- **Relationship values.** The form holds ids. The bridge reads the selected targets in one query and builds the mini documents Auto Sync expects. The query is the target Resource's `getEloquentQuery()` in the current panel (its tenant scope and your own restrictions), or the target model's query with its global scopes when the panel has no Resource for it. The target Resource is chosen with the same rule as above: a synchronised one wins over a native one. An id outside that query is a validation error on the field, even if the form's options listed it.
+- **Relationship values.** The form holds ids. The bridge reads the selected targets in one query and builds the mini documents Auto Sync expects. For an `EmbedsOne` / `EmbedsMany` relationship with a target, every representation is accepted and resolved the same way: a list of ids (strings, integers or `ObjectId`), one id, a document or a list of documents with `ref_id`, or the same as a JSON string. Only the `ref_id` of a document is read: its other fields are ignored and the copy is rebuilt from the stored target. Duplicates are removed keeping the first occurrence; an `EmbedsOne` with more than one distinct id, an empty or non-scalar reference and a document without `ref_id` are validation errors on the field. A relationship without a target (for example `HasMany` comments) keeps its documents or JSON as sent. The query is the target Resource's `getEloquentQuery()` in the current panel (its tenant scope and your own restrictions), or the target model's query with its global scopes when the panel has no Resource for it. The target Resource is chosen with the same rule as above: a synchronised one wins over a native one. An id outside that query is a validation error on the field, even if the form's options listed it.
 - **No double save.**
   - A form component with `->relationship()` on an Auto Sync relationship is refused before writing, because Filament would save it a second time outside Auto Sync.
   - A field that is neither in `$items` nor in `$mongoRelation` is refused, because Auto Sync would drop it silently.
 - **Errors.** A failed write propagates. Filament shows no success notification.
 - **Vetoed or failed delete.** At the tested commit `destroyWithSync()` removes the target copies and the referenced children before `delete()`, and ignores its result. The bridge therefore deletes in this order:
   1. It validates the `onParentDelete` policies, as `destroyWithSync()` does.
-  2. It runs the record's own `delete()`. This fires the same events and Auto Sync observer jobs.
-  3. Only if that succeeds, it calls `destroyWithSync()`, which removes the copies and the children. Its own `delete()` then finds the record gone.
+  2. It journals the deletion (see below).
+  3. It runs the record's own `delete()`. This fires the same events and Auto Sync observer jobs.
+  4. Only if that succeeds, it calls `destroyWithSync()`, which removes the copies and the children. Its own `delete()` then finds the record gone. Then it removes the journal entry.
 
-  A vetoing or throwing `deleting` listener leaves the record, its copies and its children untouched. Filament reports a failure, or shows the exception.
+  A vetoing or throwing `deleting` listener leaves the record, its copies and its children untouched, and the journal entry is removed. Filament reports a failure, or shows the exception.
 
   A `deleted` listener that throws after the record was deleted does not stop the cleanup: the copies and children are removed, then the exception is rethrown. A soft-deleted record (`SoftDeletes`) is deleted once.
 
   Soft deletes are covered only by this deletion test. Restore and force-delete actions are refused on synchronised Resources.
+- **Recovering an incomplete delete.** Deleting the record is irreversible, and the cleanup after it can still fail (a child's listener, the queue in background mode, the server, a stopped process). Before `delete()`, the bridge writes an entry to the `filament_mongodb_pending_deletions` collection of the record's own MongoDB connection: model class, key, connection, Resource, stored attributes, `status` (`pending` or `failed`), `error`, `attempts`, `created_at` and `updated_at`. The entry is removed when the cleanup completes. An entry that remains is a deletion to finish:
+
+  ```bash
+  php artisan filament-mongodb:resume-deletions --dry-run            # list: Model [key] (status, attempts: N) — error
+  php artisan filament-mongodb:resume-deletions                      # finish them, oldest first
+  php artisan filament-mongodb:resume-deletions --connection=tenant  # another MongoDB connection
+  ```
+
+  - `pending` with no error: the process stopped between the journal and the end of the cleanup. If the record is still stored, it was never deleted and the entry is dropped (`not deleted`); delete it again from the panel if you still want it gone.
+  - `failed`: the cleanup threw; `error` holds the exception class and message. Fix the cause (for example start the queue), then resume.
+  - Resuming rebuilds the record from the journaled attributes, so it works after a restart and with the record gone. It runs `destroyWithSync()` again and, in background mode, dispatches the `SyncTargetJob` removals again. Both are idempotent: Auto Sync removes only the copies and children that still reference the record, and a job for a deleted source only removes copies. A failure keeps the entry, with the new error, and the command exits non-zero. Schedule it (for example hourly) or run it after an incident.
+  - Cost: one upsert before and one delete after every synchronised deletion (see the benchmark).
 - **Tenancy.**
   - With a `BelongsTo` ownership, Filament's own `creating` observer keeps it and the tenant scope applies to the edit and delete lookups.
   - Any other ownership (for example `BelongsToMany`) is refused before the first write.
@@ -229,16 +254,19 @@ The traits override only `handleRecordCreation()` and `handleRecordUpdate()`. Th
 | --- | --- |
 | Create / Edit pages with the traits | Auto Sync |
 | `SyncedDeleteAction` (header, table row) | `destroyWithSync()` |
-| `SyncedDeleteBulkAction` | `destroyWithSync()` per selected record. A partial failure is reported with Filament's bulk failure notification. Refused with `->fetchSelectedRecords(false)` (query delete). |
+| `SyncedDeleteBulkAction` | `destroyWithSync()` per selected record. A partial failure is reported with Filament's bulk failure notification. Refused with `->fetchSelectedRecords(false)` (query delete). On a Resource without Auto Sync, `->fetchSelectedRecords(false)` deletes the selection with Filament's selected records query, as `DeleteBulkAction` does, and reports the deleted count. |
 | Create / Edit pages without the traits | refused while the panel serves |
 | Modal `CreateAction` / `EditAction` (ManageRecords, relation managers), `ReplicateAction`, plain `DeleteAction` / `DeleteBulkAction`, `ForceDelete*`, `Restore*` | refused when mounted or called, before writing |
-| Inline-editable columns (`TextInputColumn`, `ToggleColumn`, `SelectColumn`, `CheckboxColumn`) | refused before saving |
+| Edit page `save()` and `saveFormComponentOnly()`, modal `EditAction`, when the form has a component with `->relationship()` on an Auto Sync relationship | refused before Filament saves any relationship |
+| Relation manager `AssociateAction`, `DissociateAction`, `DissociateBulkAction` (also with `->fetchSelectedRecords(false)`) on a synchronised model | refused before writing the foreign key |
+| Inline-editable columns (`TextInputColumn`, `ToggleColumn`, `SelectColumn`, `CheckboxColumn`) | refused before saving, for every scalar record key (`ObjectId` string, integer, leading-zero string) |
 | Relation managers of a synchronised Resource | their own record writes are not synchronised; their actions on a synchronised model are refused |
 | Custom actions that call `save()` / `delete()` yourself | not intercepted: call Auto Sync yourself |
 
 How the refusals are installed:
 
-- **Actions.** Each guarded action's own action function is wrapped once the action is fully set up. Every way Filament runs an action ends there: modal or not, the exposed helpers such as `mountTableAction()`, nested actions and relation managers. The refusal runs after authorisation and before the write.
+- **Actions.** The bridge listens to Filament's `ActionCalling` event, which `callMountedAction()` dispatches after authorisation and validation and before the action saves its form relationships or runs its action function. Every way Filament runs an action passes there: modal or not, the exposed helpers such as `mountTableAction()`, nested actions and relation managers.
+- **Edit pages.** `EditsWithMongoAutoSync` checks the form in `save()` and `saveFormComponentOnly()` before Filament's `getState()` saves the relationships. A page that redeclares one of these methods must call `parent::`.
 - **Columns.** Inline column edits are refused in Livewire's `call` hook before `updateTableColumnState()`.
 - **Your own hooks.** Filament's `before()` and `beforeStateUpdated()` hooks stay yours: replacing them does not disable a refusal.
 - **Your own write.** An action whose action function or `using()` you replace writes your own way. Call Auto Sync there yourself.
@@ -327,6 +355,7 @@ docker run --rm -v "$PWD":/app -e MONGODB_URI=mongodb://host.docker.internal:270
 - **Gate.** The Filament path must send the same writes and dispatch the same jobs as the direct call.
 - **Report.** Reads and timings (medians of 3 runs) are recorded in `storage/benchmark/filament-bridge.json`, without thresholds.
 - **Telescope.** The benchmark refuses to run with Telescope recording.
+- **Deletion journal.** The bridge's own bookkeeping on `filament_mongodb_pending_deletions` (one upsert before and one delete after each synchronised deletion) is reported separately, not inside the Auto Sync writes, so the gate still compares like with like.
 
 ### Telescope (blog consumer, dev dependency)
 
@@ -358,36 +387,42 @@ Boot, CRUD and the inverse copies run in every profile.
 
 ## Releases
 
-A pull request merged into `main` is released by `.github/workflows/release.yml`.
+Every pull request merged into `main` becomes one `vMAJOR.MINOR.PATCH` tag and GitHub release on its exact merge commit, in the order of the merges into `main` and only after CI succeeded on that commit. `.github/workflows/release.yml` does it in three steps.
 
-1. **Trigger.** The workflow runs on `pull_request` `closed` into `main`. The job condition is `merged == true`.
-2. **CI on the merge commit.** The full CI (`ci.yml`, as a reusable workflow) runs on `merge_commit_sha`. Only if it succeeds does the publish job (the only one with `contents: write`) create the tag and the GitHub release. The release has the notes and `manifest.json` (resolved versions and the exact Auto Sync Composer reference) attached.
-3. **Version.**
-   - Tags are `vMAJOR.MINOR.PATCH`. The first release is `v0.1.0`.
-   - Otherwise the highest existing version tag is bumped by the pull request's label: `release:major`, `release:minor` or `release:patch`. Without a label the bump is patch.
-   - Two different release labels fail the run with an explicit message.
-   - Precedence: a tag already pointing at the merge commit (a rerun) wins over the label, and the label wins over the patch default.
-4. **Safety.**
-   - Tags are never moved or deleted.
-   - The tag is created atomically: the API refuses an existing ref. After a refusal the tag is read again:
-     - same commit: reused;
-     - another commit: the next version is computed again, up to 5 attempts;
-     - missing: the run fails as ambiguous.
-   - A release that already exists is left as is. A rerun after a tag-only failure creates the missing release.
-   - There is no workflow `concurrency` group, because it would cancel queued runs.
-5. **Metadata.** Pull request title and body are read from the event file as data and written to a notes file. They never reach a shell command line.
-6. **Forks.** A pull request from a fork gets a read-only `GITHUB_TOKEN` in `pull_request` workflows, so its merge cannot publish. Re-run the release for that merge from a branch of this repository: merge a follow-up pull request, or push the merge commit to a branch and open a pull request from it.
+1. **Plan.** `pull_request_target` `closed` into `main`, `merged == true`: the merge commit is `merge_commit_sha`.
+2. **CI and record.** The full CI (`ci.yml`, as a reusable workflow) runs on the merge commit. Its result is stored as the `release/ci` commit status of that commit (`success` or `failure`). A rerun that passes overwrites a failure.
+3. **Reconcile.** One publisher at a time (`concurrency: release-publish`, queued runs are not cancelled). It walks `main`'s first-parent history after the last released commit (the highest version tag in `main`; the anchor is `v0.1.0`):
+   - a commit that is not the merge commit of a pull request merged into `main` (a direct push, a pull request into another branch) is skipped;
+   - a merge commit whose `release/ci` is not `success` stops the walk: it and every later merge wait, and the run reports `blocked=…` with a `::warning::` annotation;
+   - otherwise it is tagged with the next version for its label (`release:major`, `release:minor`, `release:patch`; patch without a label; two different labels block the walk with an explicit reason), and the release is created with the notes and `manifest.json` (resolved versions and the exact Auto Sync Composer reference).
 
-`vendor/bin/pest --testsuite=Release` exercises these rules with temporary git repositories and a local fake of the GitHub API:
+   A run for a later merge therefore releases the earlier ones first, or waits for them. Queue arrival order never decides.
 
-- not merged, another branch, conflicting labels;
-- first tag, bumps;
-- rerun after only the tag, release already present;
-- a race between two merges and two simultaneous runs;
-- an ambiguous conflict;
-- notes keeping the locked Auto Sync commit after `develop` moves.
+**Safety.**
 
-Nothing is published by the tests.
+- Tags are never moved or deleted. A commit that is an ancestor of an already released commit is never released, so a higher version never lands on an older commit.
+- Tag creation is atomic: the API refuses an existing ref. After a refusal the tag is read again: same commit, reused; another commit, a competing publisher advanced and the walk restarts from the new last release (up to 5 attempts); missing, the run fails as ambiguous.
+- A duplicate event (the same merge delivered twice) finds the commit already tagged and only completes what is missing.
+- An interrupted publication (tag created, release or `manifest.json` missing) is completed by the next run.
+
+**Forks.** `pull_request_target` gives the run this repository's token also for a pull request from a fork. It only checks out commits that are already in `main` (the accepted merge commit, then `main` itself), never the pull request head, and pull request title and body are read from the event file as data: they never reach a shell command line.
+
+**Recovery and dry run.** Actions → Release → Run workflow (`workflow_dispatch`):
+
+- `sha` = a merge commit: runs CI on it, records the result, then reconciles. Use it when an event was missed or CI failed for a transient reason.
+- `sha` empty: only reconciles. Use it after an interrupted publication.
+- `dry_run` = true: records nothing and creates nothing; it lists `vX.Y.Z=<sha> #N (dry run)` for each merge that would be released and the `blocked=` reason, if any.
+
+Locally, against the GitHub API (`GITHUB_REPOSITORY`, `GITHUB_TOKEN`):
+
+```bash
+git fetch origin main
+php scripts/release/release.php reconcile --history .git --main origin/main --dry-run
+```
+
+**Reading a pending release.** `blocked=#N <sha>: CI on the merge commit has not reported yet` means the CI of that merge is still running or its event was missed: wait, or dispatch with that `sha`. `… is failure` means CI failed: fix `main` with a new pull request or re-run the failed run; once `release/ci` is `success`, the next run (or a dispatch without `sha`) releases it and every merge after it, in order. A labels reason means fixing the labels of that pull request, then dispatching without `sha`.
+
+`vendor/bin/pest --testsuite=Release` exercises these rules with temporary git repositories and a local fake of the GitHub API: anchor at `v0.1.0`, merge order, two concurrent publishers, CI failing then passing, duplicate delivery, interrupted publication, mixed labels, unmerged pull requests and other base branches, a fork-origin pull request, the dry run and the recovery dispatch. Nothing is published by the tests.
 
 `.github/workflows/compatibility.yml` runs weekly and on demand. It runs the blog consumer with Auto Sync updated to the current `develop` and records the tested commit. It is read-only and never releases.
 

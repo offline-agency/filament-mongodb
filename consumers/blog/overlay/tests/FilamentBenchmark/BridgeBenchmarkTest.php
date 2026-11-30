@@ -8,6 +8,8 @@
  *
  * Gate: the Filament path must send exactly the writes and dispatch exactly the jobs of the direct call.
  * Timings are recorded in storage/benchmark/filament-bridge.json, without thresholds.
+ * The bridge's own deletion journal (PendingDeletion::COLLECTION) is counted apart, as journal_writes: it is not an
+ * Auto Sync write, so it stays out of the gate, and its cost is asserted on its own (one upsert, one delete).
  */
 
 use App\Filament\Resources\Articles\Pages\CreateArticle;
@@ -19,6 +21,7 @@ use Filament\Facades\Filament;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
+use OfflineAgency\FilamentMongoDB\AutoSync\PendingDeletion;
 use OfflineAgency\MongoAutoSync\Jobs\SyncTargetJob;
 use Tests\Support\CommandCounter;
 
@@ -46,7 +49,7 @@ function benchPayload(array $categories): string
 }
 
 /**
- * @return array{writes: array{batches: int, documents: int}, reads: int, jobs: int, worker_writes: array{batches: int, documents: int}, ms: float, worker_ms: float}
+ * @return array{writes: array{batches: int, documents: int}, reads: int, journal_writes: array{batches: int, documents: int}, jobs: int, worker_writes: array{batches: int, documents: int}, ms: float, worker_ms: float}
  */
 function benchRun(string $path, string $operation, int $references, bool $background): array
 {
@@ -85,6 +88,7 @@ function benchRun(string $path, string $operation, int $references, bool $backgr
     return [
         'writes' => $counter->writes(BENCH_COLLECTIONS),
         'reads' => $counter->reads(BENCH_COLLECTIONS),
+        'journal_writes' => $counter->writes([PendingDeletion::COLLECTION]),
         'jobs' => $jobs->count(),
         'worker_writes' => $worker->writes(BENCH_COLLECTIONS),
         'ms' => round($ms, 2),
@@ -129,7 +133,10 @@ it('costs exactly what the direct Auto Sync call costs', function (string $mode,
 
     expect($row['filament']['writes'])->toBe($row['direct']['writes'], 'duplicated or missing sync writes')
         ->and($row['filament']['jobs'])->toBe($row['direct']['jobs'], 'duplicated or missing sync jobs')
-        ->and($row['filament']['worker_writes'])->toBe($row['direct']['worker_writes'], 'different worker writes');
+        ->and($row['filament']['worker_writes'])->toBe($row['direct']['worker_writes'], 'different worker writes')
+        ->and($row['direct']['journal_writes'])->toBe(['batches' => 0, 'documents' => 0])
+        // the journal of a synchronised deletion: one upsert before delete(), one delete once the cleanup is done
+        ->and($row['filament']['journal_writes'])->toBe($operation === 'delete' ? ['batches' => 2, 'documents' => 2] : ['batches' => 0, 'documents' => 0]);
 
     $file = storage_path('benchmark/filament-bridge.json');
     @mkdir(dirname($file), recursive: true);
