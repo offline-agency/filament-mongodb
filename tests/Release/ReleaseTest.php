@@ -285,14 +285,23 @@ describe('releases in merge order', function () {
             ->and(remoteTags($repo))->not->toContain($broken);
     });
 
-    it('keeps a success when a failed run finishes after the passing rerun', function () {
+    it('derives the CI state from every recorded status, whatever order concurrent runs post in', function () {
         $repo = releaseHistory();
-        $a = mergePullRequest($repo, 91);
+        [$a, $b, $c] = [mergePullRequest($repo, 91), mergePullRequest($repo, 92), mergePullRequest($repo, 93)];
+        // a: the passing rerun posts first, the slow failed run after it
         recordCi($repo, $a);
+        expect(recordCi($repo, $a, 'failure')[1])->toBe("recorded {$a} failure\n");
+        // b: failure, then the passing rerun
+        recordCi($repo, $b, 'failure');
+        recordCi($repo, $b);
+        // c: superseded, then an old run that passes: the maintainers' decision stands
+        recordCi($repo, $c, 'superseded');
+        recordCi($repo, $c);
+        recordCi($repo, $c, 'failure');
 
-        expect(recordCi($repo, $a, 'failure')[1])->toBe("kept {$a} success\n")
-            ->and(recordCi($repo, $a, 'cancelled')[1])->toBe("kept {$a} success\n")
-            ->and(reconcile($repo)[1])->toBe("v0.1.1={$a} #91\n");
+        [, $out, $err] = reconcile($repo);
+        expect($out)->toBe("v0.1.1={$a} #91\nv0.1.2={$b} #92\n")
+            ->and($err)->toContain("#93 {$c}: superseded by the maintainers, never released");
     });
 
     it('applies each pull request label in turn and waits at conflicting labels', function () {
@@ -593,6 +602,17 @@ describe('GitHub API adapter', function () {
 
         [$code, $out, $err] = reconcileWithApi($this->repo, $this->env);
         expect($code)->toBe(0)->and($out)->toBe('')->and($err)->toContain('last release in main: v0.1.1');
+    });
+
+    it('reads every release/ci status of a commit through the API, not only the newest', function () {
+        // the passing run posted before the slow failed one; another context in between
+        runRelease(['record', '--sha', $this->a, '--result', 'success'], $this->env);
+        $state = json_decode(file_get_contents($this->state), true);
+        $state['statuses'][$this->a][] = ['state' => 'failure', 'context' => 'other/check'];
+        file_put_contents($this->state, json_encode($state));
+        runRelease(['record', '--sha', $this->a, '--result', 'failure'], $this->env);
+
+        expect(reconcileWithApi($this->repo, $this->env)[1])->toStartWith("v0.1.0={$this->a} #7\nblocked=#8");
     });
 
     it('skips a commit whose only pull request is not merged at that commit', function () {

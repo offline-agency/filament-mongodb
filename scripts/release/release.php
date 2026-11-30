@@ -13,7 +13,7 @@
  * succeeded on that commit, in the order of the merges into main:
  *
  * - record: the release workflow stores the CI result of a merge commit as its `release/ci` commit status (a
- *   rerun that passes overwrites a failure; a failure never overwrites a success). `superseded` (state error) is a
+ *   rerun that passes overrides a failure; a failure never overrides a success, whatever the order of the posts). `superseded` (state error) is a
  *   maintainer's decision that a failed merge, fixed by a later one, is never released: the walk goes past it;
  * - reconcile: walks main's first-parent history after the last released commit (the highest version tag in that
  *   history; v0.1.0 for this repository). Each merge commit of a pull request merged into main is released in turn
@@ -69,12 +69,31 @@ interface Remote
     public function pullRequestFor(string $sha): ?array;
 
     /** The latest `release/ci` state of the commit (success, failure, pending, error), or null. */
+    /** The effective release/ci state of a commit, from every status ever recorded for it (see effectiveState()). */
     public function ciState(string $sha): ?string;
 
     public function recordCi(string $sha, string $state, string $description): void;
 }
 
 const CI_CONTEXT = 'release/ci';
+
+/**
+ * Statuses are records, never updated in place, and two record jobs can post in any order. The effective state is
+ * therefore derived from all of them, not from the newest: a maintainer's supersede (error) wins, then any success
+ * (a passing run is final), then the newest state.
+ *
+ * @param  list<string>  $states  newest first
+ */
+function effectiveState(array $states): ?string
+{
+    foreach (['error', 'success'] as $final) {
+        if (in_array($final, $states, true)) {
+            return $final;
+        }
+    }
+
+    return $states[0] ?? null;
+}
 
 final class Version
 {
@@ -451,13 +470,14 @@ final class GitRemote implements Remote
 
     public function ciState(string $sha): ?string
     {
-        return $this->json('statuses')[$sha] ?? null;
+        return effectiveState(array_reverse((array) ($this->json('statuses')[$sha] ?? [])));
     }
 
     public function recordCi(string $sha, string $state, string $description): void
     {
+        // appended, as GitHub keeps every status
         $statuses = $this->json('statuses');
-        $statuses[$sha] = $state;
+        $statuses[$sha] = [...(array) ($statuses[$sha] ?? []), $state];
         file_put_contents("{$this->repository}.statuses.json", json_encode($statuses, JSON_PRETTY_PRINT));
     }
 
@@ -573,14 +593,15 @@ final class GitHubRemote implements Remote
         [$status, $statuses] = $this->request('GET', "/repos/{$this->repository}/commits/{$sha}/statuses?per_page=100");
         $this->expect($status, [200], "read the statuses of {$sha}");
 
-        // newest first
+        // newest first; the release workflow posts a handful per commit, well below one page
+        $states = [];
         foreach ($statuses as $commitStatus) {
             if (($commitStatus['context'] ?? null) === CI_CONTEXT) {
-                return $commitStatus['state'];
+                $states[] = (string) $commitStatus['state'];
             }
         }
 
-        return null;
+        return effectiveState($states);
     }
 
     public function recordCi(string $sha, string $state, string $description): void
@@ -758,12 +779,7 @@ function main(array $argv): int
             }
             $result = $o['result'] ?? '';
             $state = ciStatus($result);
-            // success is final: a failed run that finishes after a passing rerun does not take it back
-            if ($state === 'failure' && remote()->ciState($sha) === 'success') {
-                echo "kept {$sha} success\n";
-
-                return 0;
-            }
+            // no read before the write: the effective state is derived from every recorded status (effectiveState())
             remote()->recordCi($sha, $state, $result === 'superseded' ? 'Superseded: never released' : "CI on the merge commit: {$result}");
             echo "recorded {$sha} {$state}\n";
 
