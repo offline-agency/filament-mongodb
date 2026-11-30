@@ -130,13 +130,25 @@ final class RelationshipPayload
     private static function encodeTargets(MDModel $model, string $key, array $relation, mixed $value, string $errorKey): string
     {
         if (is_string($value)) {
+            // JSON: a list, a document (object) or one id; anything else is an id as typed
             $decoded = json_decode($value, true);
-            $value = is_array($decoded) ? $decoded : $value;
+            $isObject = str_starts_with(ltrim($value), '{');
+            $value = match (true) {
+                is_array($decoded) && $isObject && $decoded === [] => throw self::invalidReference($errorKey),
+                is_array($decoded), is_string($decoded), is_int($decoded) => $decoded,
+                default => $value,
+            };
         }
 
-        // a single document (EmbedsOne, or a JSON object) rather than a list
-        if (is_array($value) && array_key_exists('ref_id', $value)) {
-            $value = [$value];
+        if (is_array($value) && ! array_is_list($value)) {
+            $value = match (true) {
+                // a single document (EmbedsOne, or a JSON object) rather than a list
+                array_key_exists('ref_id', $value) => [$value],
+                // documents keyed by item (a Repeater's state)
+                array_filter($value, is_array(...)) === $value => array_values($value),
+                // a document without ref_id: its values are not references
+                default => throw self::invalidReference($errorKey),
+            };
         }
 
         $ids = [];

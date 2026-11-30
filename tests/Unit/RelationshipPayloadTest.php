@@ -125,6 +125,8 @@ describe('references of a relationship with a target', function () {
         'JSON list of documents' => fn (Category $category) => json_encode([['ref_id' => (string) $category->getKey(), 'name' => 'Outdated']]),
         'JSON document' => fn (Category $category) => json_encode(['ref_id' => (string) $category->getKey(), 'name' => 'Outdated']),
         'JSON list of ids' => fn (Category $category) => json_encode([(string) $category->getKey()]),
+        'JSON id' => fn (Category $category) => json_encode((string) $category->getKey()),
+        'documents keyed by item' => fn (Category $category) => ['item-1' => ['ref_id' => (string) $category->getKey(), 'name' => 'Outdated']],
     ];
 
     it('rebuilds a permitted target from its stored values', function (Closure $represent) {
@@ -157,11 +159,20 @@ describe('references of a relationship with a target', function () {
         }
     })->with([
         'document without ref_id' => [[['name' => 'Allowed']]],
+        'single document without ref_id' => [['name' => 'Allowed']],
+        'empty JSON object' => ['{}'],
+        'JSON document without ref_id' => ['{"name": "Allowed"}'],
         'empty ref_id' => [[['ref_id' => '']]],
         'nested list' => [[[['x']]]],
         'JSON scalar' => ['true'],
         'object' => [[new stdClass]],
     ]);
+
+    it('never reads the values of a document without ref_id as references', function () {
+        foreach ([['name' => (string) $this->allowed->getKey()], json_encode(['name' => (string) $this->allowed->getKey()])] as $value) {
+            expect(fn () => RelationshipPayload::build(new Article, ['categories' => $value], creating: false))->toThrow(ValidationException::class);
+        }
+    });
 
     it('keeps the order and removes duplicates across representations', function () {
         $other = Category::query()->create(['name' => 'Other', 'slug' => 'other']);
