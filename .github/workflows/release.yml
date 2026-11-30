@@ -16,6 +16,10 @@ on:
         description: Merge commit to run CI on and record (empty = only reconcile)
         type: string
         required: false
+      supersede:
+        description: Never release this sha (its CI failure is fixed by a later merge); no CI runs
+        type: boolean
+        default: false
       dry_run:
         description: List what would be released without writing
         type: boolean
@@ -37,6 +41,7 @@ jobs:
     outputs:
       release: ${{ steps.plan.outputs.release }}
       sha: ${{ steps.plan.outputs.sha }}
+      supersede: ${{ steps.plan.outputs.release == 'true' && inputs.supersede == true }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -58,7 +63,7 @@ jobs:
   ci:
     name: CI on the merge commit
     needs: plan
-    if: needs.plan.outputs.release == 'true'
+    if: needs.plan.outputs.release == 'true' && needs.plan.outputs.supersede != 'true'
     uses: ./.github/workflows/ci.yml
     with:
       ref: ${{ needs.plan.outputs.sha }}
@@ -83,7 +88,7 @@ jobs:
       - env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SHA: ${{ needs.plan.outputs.sha }}
-          RESULT: ${{ needs.ci.result }}
+          RESULT: ${{ needs.plan.outputs.supersede == 'true' && 'superseded' || needs.ci.result }}
         run: php scripts/release/release.php record --sha "$SHA" --result "$RESULT"
 
   publish:
@@ -91,9 +96,10 @@ jobs:
     needs: [plan, record]
     if: always() && needs.plan.result == 'success' && (needs.record.result == 'success' || needs.record.result == 'skipped')
     runs-on: ubuntu-latest
-    # one publisher at a time; a newer run that replaces a pending one reconciles its merges too
+    # one publisher at a time; a newer run that replaces a pending one reconciles its merges too. A dry run has its
+    # own group: it writes nothing, so it must never replace a pending publisher
     concurrency:
-      group: release-publish
+      group: ${{ inputs.dry_run == true && 'release-dry-run' || 'release-publish' }}
       cancel-in-progress: false
     # the only job allowed to create tags and releases
     permissions:

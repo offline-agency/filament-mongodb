@@ -224,7 +224,7 @@ describe('releases in merge order', function () {
 
         recordCi($repo, $c);
         [$code, $out, $err] = reconcile($repo);
-        expect($code)->toBe(0)->and($out)->toBe("blocked=#11 {$a}: CI on the merge commit has not reported yet. This and every later merge wait: re-run the release workflow of that pull request (or run it with workflow_dispatch and this sha) once CI succeeds.\n")
+        expect($code)->toBe(0)->and($out)->toBe("blocked=#11 {$a}: CI on the merge commit has not reported yet. This and every later merge wait: re-run the release workflow of that pull request (or run it with workflow_dispatch and this sha) once CI succeeds, or, if a later merge fixes it, run it with this sha and supersede.\n")
             ->and($err)->toContain('::warning::Release waiting: #11')
             ->and(remoteTags($repo))->toBe(['v0.1.0' => $repo['base']]);
 
@@ -258,7 +258,7 @@ describe('releases in merge order', function () {
         recordCi($repo, $c);
 
         [, $out] = reconcile($repo);
-        expect($out)->toBe("v0.1.1={$a} #21\nblocked=#22 {$b}: CI on the merge commit is failure. This and every later merge wait: re-run the release workflow of that pull request (or run it with workflow_dispatch and this sha) once CI succeeds.\n")
+        expect($out)->toBe("v0.1.1={$a} #21\nblocked=#22 {$b}: CI on the merge commit is failure. This and every later merge wait: re-run the release workflow of that pull request (or run it with workflow_dispatch and this sha) once CI succeeds, or, if a later merge fixes it, run it with this sha and supersede.\n")
             ->and(array_keys(remoteTags($repo)))->toBe(['v0.1.0', 'v0.1.1']);
 
         recordCi($repo, $b, 'cancelled');
@@ -267,6 +267,32 @@ describe('releases in merge order', function () {
         recordCi($repo, $b); // the re-run passed
         expect(reconcile($repo)[1])->toBe("v0.1.2={$b} #22\nv0.1.3={$c} #23\n")
             ->and(remoteTags($repo))->toBe(['v0.1.0' => $repo['base'], 'v0.1.1' => $a, 'v0.1.2' => $b, 'v0.1.3' => $c]);
+    });
+
+    it('goes past a failed merge the maintainers supersede, without releasing it', function () {
+        $repo = releaseHistory();
+        $broken = mergePullRequest($repo, 81);
+        $fix = mergePullRequest($repo, 82);
+        recordCi($repo, $broken, 'failure');
+        recordCi($repo, $fix);
+        expect(reconcile($repo)[1])->toStartWith("blocked=#81 {$broken}");
+
+        // workflow_dispatch with sha and supersede: no CI, the decision is recorded
+        expect(recordCi($repo, $broken, 'superseded')[1])->toBe("recorded {$broken} error\n");
+        [, $out, $err] = reconcile($repo);
+        expect($out)->toBe("v0.1.1={$fix} #82\n")
+            ->and($err)->toContain("#81 {$broken}: superseded by the maintainers, never released")
+            ->and(remoteTags($repo))->not->toContain($broken);
+    });
+
+    it('keeps a success when a failed run finishes after the passing rerun', function () {
+        $repo = releaseHistory();
+        $a = mergePullRequest($repo, 91);
+        recordCi($repo, $a);
+
+        expect(recordCi($repo, $a, 'failure')[1])->toBe("kept {$a} success\n")
+            ->and(recordCi($repo, $a, 'cancelled')[1])->toBe("kept {$a} success\n")
+            ->and(reconcile($repo)[1])->toBe("v0.1.1={$a} #91\n");
     });
 
     it('applies each pull request label in turn and waits at conflicting labels', function () {
@@ -316,7 +342,7 @@ describe('releases in merge order', function () {
         recordCi($repo, $later);
 
         [, $out] = reconcile($repo);
-        expect($out)->toBe("blocked=#71 {$missed}: CI on the merge commit has not reported yet. This and every later merge wait: re-run the release workflow of that pull request (or run it with workflow_dispatch and this sha) once CI succeeds.\n")
+        expect($out)->toBe("blocked=#71 {$missed}: CI on the merge commit has not reported yet. This and every later merge wait: re-run the release workflow of that pull request (or run it with workflow_dispatch and this sha) once CI succeeds, or, if a later merge fixes it, run it with this sha and supersede.\n")
             ->and(remoteTags($repo))->toHaveCount(1);
 
         // workflow_dispatch with sha: CI runs on it, record, then reconcile

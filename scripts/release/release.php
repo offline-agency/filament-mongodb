@@ -4,7 +4,7 @@
  * Release automation for merged pull requests (used by .github/workflows/release.yml).
  *
  *   php scripts/release/release.php plan      --event <event.json>                      -> key=value lines (GITHUB_OUTPUT)
- *   php scripts/release/release.php record    --sha <merge commit> --result <CI result>  -> commit status release/ci
+ *   php scripts/release/release.php record    --sha <merge commit> --result <CI result|superseded> -> commit status release/ci
  *   php scripts/release/release.php reconcile [--history .git] [--main origin/main] [--dry-run]
  *   php scripts/release/release.php manifest  --lock composer.lock --out manifest.json
  *   php scripts/release/release.php notes     --event <event.json> --manifest manifest.json --out notes.md
@@ -13,7 +13,8 @@
  * succeeded on that commit, in the order of the merges into main:
  *
  * - record: the release workflow stores the CI result of a merge commit as its `release/ci` commit status (a
- *   rerun that passes overwrites a failure);
+ *   rerun that passes overwrites a failure; a failure never overwrites a success). `superseded` (state error) is a
+ *   maintainer's decision that a failed merge, fixed by a later one, is never released: the walk goes past it;
  * - reconcile: walks main's first-parent history after the last released commit (the highest version tag in that
  *   history; v0.1.0 for this repository). Each merge commit of a pull request merged into main is released in turn
  *   with the next version for its label; the walk stops at the first one whose CI has not succeeded, and reports
@@ -236,9 +237,14 @@ final class Releaser
 
             $number = (int) ($pr['number'] ?? 0);
             $state = $this->remote->ciState($sha);
+            if ($state === 'error') {
+                $this->log[] = "#{$number} {$sha}: superseded by the maintainers, never released";
+
+                continue;
+            }
             if ($state !== 'success') {
                 $this->blocked = "#{$number} {$sha}: CI on the merge commit ".($state === null ? 'has not reported yet' : "is {$state}")
-                    .'. This and every later merge wait: re-run the release workflow of that pull request (or run it with workflow_dispatch and this sha) once CI succeeds.';
+                    .'. This and every later merge wait: re-run the release workflow of that pull request (or run it with workflow_dispatch and this sha) once CI succeeds, or, if a later merge fixes it, run it with this sha and supersede.';
 
                 return true;
             }
@@ -715,6 +721,8 @@ function ciStatus(string $result): string
     return match ($result) {
         'success' => 'success',
         'failure', 'cancelled', 'skipped' => 'failure',
+        // a maintainer's decision: this merge is never released, the walk continues after it
+        'superseded' => 'error',
         default => throw new ReleaseError("Unknown CI result [{$result}]."),
     };
 }
@@ -749,8 +757,15 @@ function main(array $argv): int
                 throw new ReleaseError("Invalid commit sha [{$sha}].");
             }
             $result = $o['result'] ?? '';
-            remote()->recordCi($sha, ciStatus($result), "CI on the merge commit: {$result}");
-            echo "recorded {$sha} ".ciStatus($result)."\n";
+            $state = ciStatus($result);
+            // success is final: a failed run that finishes after a passing rerun does not take it back
+            if ($state === 'failure' && remote()->ciState($sha) === 'success') {
+                echo "kept {$sha} success\n";
+
+                return 0;
+            }
+            remote()->recordCi($sha, $state, $result === 'superseded' ? 'Superseded: never released' : "CI on the merge commit: {$result}");
+            echo "recorded {$sha} {$state}\n";
 
             return 0;
 

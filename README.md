@@ -394,9 +394,10 @@ Boot, CRUD and the inverse copies run in every profile.
 Every pull request merged into `main` becomes one `vMAJOR.MINOR.PATCH` tag and GitHub release on its exact merge commit, in the order of the merges into `main` and only after CI succeeded on that commit. `.github/workflows/release.yml` does it in three steps.
 
 1. **Plan.** `pull_request_target` `closed` into `main`, `merged == true`: the merge commit is `merge_commit_sha`.
-2. **CI and record.** The full CI (`ci.yml`, as a reusable workflow) runs on the merge commit. Its result is stored as the `release/ci` commit status of that commit (`success` or `failure`). A rerun that passes overwrites a failure.
-3. **Reconcile.** One publisher at a time (`concurrency: release-publish`, queued runs are not cancelled). It walks `main`'s first-parent history after the last released commit (the highest version tag in `main`; the anchor is `v0.1.0`):
+2. **CI and record.** The full CI (`ci.yml`, as a reusable workflow) runs on the merge commit. Its result is stored as the `release/ci` commit status of that commit (`success` or `failure`). A rerun that passes overwrites a failure; a failure never overwrites a success (a slow failed run that finishes after the passing rerun is ignored).
+3. **Reconcile.** One publisher at a time (`concurrency: release-publish`, a running publisher is never cancelled; a newer pending run replaces an older pending one and reconciles its merges too). Dry runs use their own group, so they never replace a pending publisher. It walks `main`'s first-parent history after the last released commit (the highest version tag in `main`; the anchor is `v0.1.0`):
    - a commit that is not the merge commit of a pull request merged into `main` (a direct push, a pull request into another branch) is skipped;
+   - a merge commit the maintainers superseded (`release/ci` = `error`, see below) is never released and the walk goes past it;
    - a merge commit whose `release/ci` is not `success` stops the walk: it and every later merge wait, and the run reports `blocked=…` with a `::warning::` annotation;
    - otherwise it is tagged with the next version for its label (`release:major`, `release:minor`, `release:patch`; patch without a label; two different labels block the walk with an explicit reason), and the release is created with the notes and `manifest.json` (resolved versions and the exact Auto Sync Composer reference).
 
@@ -415,6 +416,7 @@ Every pull request merged into `main` becomes one `vMAJOR.MINOR.PATCH` tag and G
 
 - `sha` = a merge commit: runs CI on it, records the result, then reconciles. Use it when an event was missed or CI failed for a transient reason.
 - `sha` empty: only reconciles. Use it after an interrupted publication.
+- `sha` = a merge commit and `supersede` = true: no CI runs; the merge is recorded as superseded and never released, and the walk continues with the merges after it. Use it when CI fails deterministically on that commit and a later merge fixes `main`: CI on the old commit can never pass, so without this decision every later merge would wait.
 - `dry_run` = true: records nothing and creates nothing; it lists `vX.Y.Z=<sha> #N (dry run)` for each merge that would be released and the `blocked=` reason, if any.
 
 Locally, against the GitHub API (`GITHUB_REPOSITORY`, `GITHUB_TOKEN`):
@@ -424,9 +426,9 @@ git fetch origin main
 php scripts/release/release.php reconcile --history .git --main origin/main --dry-run
 ```
 
-**Reading a pending release.** `blocked=#N <sha>: CI on the merge commit has not reported yet` means the CI of that merge is still running or its event was missed: wait, or dispatch with that `sha`. `… is failure` means CI failed: fix `main` with a new pull request or re-run the failed run; once `release/ci` is `success`, the next run (or a dispatch without `sha`) releases it and every merge after it, in order. A labels reason means fixing the labels of that pull request, then dispatching without `sha`.
+**Reading a pending release.** `blocked=#N <sha>: CI on the merge commit has not reported yet` means the CI of that merge is still running or its event was missed: wait, or dispatch with that `sha`. `… is failure` means CI failed: if it was transient, re-run the failed run; once `release/ci` is `success`, the next run (or a dispatch without `sha`) releases it and every merge after it, in order. If the failure is real, merge the fix, then dispatch with the failed merge's `sha` and `supersede`: that merge gets no version, the fix and the merges after it are released in order. A labels reason means fixing the labels of that pull request, then dispatching without `sha`.
 
-`vendor/bin/pest --testsuite=Release` exercises these rules with temporary git repositories and a local fake of the GitHub API: anchor at `v0.1.0`, merge order, two concurrent publishers, CI failing then passing, duplicate delivery, interrupted publication, mixed labels, unmerged pull requests and other base branches, a fork-origin pull request, the dry run and the recovery dispatch. Nothing is published by the tests.
+`vendor/bin/pest --testsuite=Release` exercises these rules with temporary git repositories and a local fake of the GitHub API: anchor at `v0.1.0`, merge order, two concurrent publishers, CI failing then passing, a failure recorded after a success, a superseded merge, duplicate delivery, interrupted publication, mixed labels, unmerged pull requests and other base branches, a fork-origin pull request, the dry run and the recovery dispatch. Nothing is published by the tests.
 
 `.github/workflows/compatibility.yml` runs weekly and on demand. It runs the blog consumer with Auto Sync updated to the current `develop` and records the tested commit. It is read-only and never releases.
 

@@ -22,7 +22,7 @@ it('releases accepted merge commits in order, with write access only where neede
     // pull_request_target: the base repository's token also for a fork; only commits already in main are checked out
     expect($release['on']['pull_request_target'])->toBe(['types' => ['closed'], 'branches' => ['main']])
         ->and($release['on'])->not->toHaveKey('pull_request')
-        ->and(array_keys($release['on']['workflow_dispatch']['inputs']))->toBe(['sha', 'dry_run'])
+        ->and(array_keys($release['on']['workflow_dispatch']['inputs']))->toBe(['sha', 'supersede', 'dry_run'])
         ->and($release)->not->toHaveKey('concurrency')
         ->and($release['permissions'])->toBe(['contents' => 'read'])
         ->and($jobs['plan']['if'])->toBe("github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true")
@@ -32,7 +32,10 @@ it('releases accepted merge commits in order, with write access only where neede
         ->and($jobs['record']['if'])->toContain('always()')
         ->and($jobs['record']['permissions'])->toBe(['contents' => 'read', 'statuses' => 'write'])
         ->and($jobs['publish']['needs'])->toBe(['plan', 'record'])
-        ->and($jobs['publish']['concurrency'])->toBe(['group' => 'release-publish', 'cancel-in-progress' => false])
+        // a dry run never replaces a pending publisher: its own group
+        ->and($jobs['publish']['concurrency'])->toBe(['group' => "\${{ inputs.dry_run == true && 'release-dry-run' || 'release-publish' }}", 'cancel-in-progress' => false])
+        ->and($jobs['ci']['if'])->toContain("needs.plan.outputs.supersede != 'true'")
+        ->and($jobs['record']['steps'][2]['env']['RESULT'])->toBe("\${{ needs.plan.outputs.supersede == 'true' && 'superseded' || needs.ci.result }}")
         ->and($jobs['publish']['permissions'])->toBe(['contents' => 'write', 'pull-requests' => 'read', 'statuses' => 'read']);
 
     foreach (['plan', 'ci'] as $job) {
