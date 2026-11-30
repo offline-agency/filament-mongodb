@@ -14,12 +14,16 @@ use OfflineAgency\FilamentMongoDB\AutoSync\MongoAutoSyncDriver;
 use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
 use OfflineAgency\FilamentMongoDB\FilamentMongoDBPlugin;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Article;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Author;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Category;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Comment;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Gadget;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Post;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\CreateArticle;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\AuthorResource\Pages\EditAuthor;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\AuthorResource\RelationManagers\ArticlesRelationManager;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\AuthorResource\RelationManagers\PostsRelationManager;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\GadgetResource\Pages\CreateGadget;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\GuardedArticleResource\Pages\EditGuardedArticle;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\GuardedArticleResource\Pages\ListGuardedArticles;
@@ -309,4 +313,53 @@ it('refuses a modal EditAction whose form saves an Auto Sync relationship before
     expect(rawDocument('articles', $article->getKey()))->toMatchArray(['title' => 'Kept', 'status' => 'draft'])
         ->and(storedComments($article))->toBe($before)
         ->and($this->syncEvents)->toBe([]);
+});
+
+describe('association actions of a relation manager', function () {
+    beforeEach(function () {
+        $this->author = Author::query()->create(['name' => 'Ada']);
+        $this->other = Author::query()->create(['name' => 'Bob']);
+        $this->page = ['ownerRecord' => $this->author, 'pageClass' => EditAuthor::class];
+    });
+
+    it('refuses them on synchronised records before any foreign key or copy changes', function (string $action) {
+        livewire(CreateArticle::class)->fillForm(['title' => 'Linked', 'status' => 'draft', 'categories' => [(string) $this->news->getKey()]])->call('create');
+        $linked = Article::query()->sole();
+        Article::query()->whereKey($linked->getKey())->update(['author_id' => (string) $this->author->getKey()]);
+        $free = Article::query()->create(['title' => 'Free', 'status' => 'draft']);
+        $before = [rawDocument('articles', $linked->getKey()), rawDocument('articles', $free->getKey()), rawDocument('categories', $this->news->getKey())];
+        $this->syncEvents = [];
+
+        $call = match ($action) {
+            'associate' => fn () => livewire(ArticlesRelationManager::class, $this->page)->callAction(TestAction::make('associate')->table(), ['recordId' => (string) $free->getKey()]),
+            'dissociate' => fn () => livewire(ArticlesRelationManager::class, $this->page)->callAction(TestAction::make('dissociate')->table($linked)),
+            default => fn () => livewire(ArticlesRelationManager::class, $this->page)->selectTableRecords([$linked->getKey()])->callAction(TestAction::make(substr($action, 5))->table()->bulk()),
+        };
+
+        expect($call)->toThrow(AutoSyncConfigurationException::class, 'without Auto Sync');
+
+        expect([rawDocument('articles', $linked->getKey()), rawDocument('articles', $free->getKey()), rawDocument('categories', $this->news->getKey())])->toEqual($before)
+            ->and($this->syncEvents)->toBe([]);
+    })->with(['associate', 'dissociate', 'bulk:dissociate', 'bulk:dissociateQuery']);
+
+    it('leaves them to Filament for native records', function () {
+        [$linked, $kept, $free] = seedRecords(Post::class, [
+            ['title' => 'Linked', 'status' => 'draft', 'author_id' => (string) $this->author->getKey()],
+            ['title' => 'Kept', 'status' => 'draft', 'author_id' => (string) $this->author->getKey()],
+            ['title' => 'Free', 'status' => 'draft'],
+        ]);
+        $other = Post::query()->create(['title' => 'Other', 'status' => 'draft', 'author_id' => (string) $this->other->getKey()]);
+
+        livewire(PostsRelationManager::class, $this->page)->callAction(TestAction::make('associate')->table(), ['recordId' => (string) $free->getKey()])->assertHasNoErrors();
+        expect(rawDocument('posts', $free->getKey())['author_id'])->toBe((string) $this->author->getKey());
+
+        livewire(PostsRelationManager::class, $this->page)->callAction(TestAction::make('dissociate')->table($free));
+        livewire(PostsRelationManager::class, $this->page)->selectTableRecords([$linked->getKey()])->callAction(TestAction::make('dissociate')->table()->bulk());
+        expect(rawDocument('posts', $free->getKey())['author_id'])->toBeNull()
+            ->and(rawDocument('posts', $linked->getKey())['author_id'])->toBeNull();
+
+        livewire(PostsRelationManager::class, $this->page)->selectTableRecords([$kept->getKey()])->callAction(TestAction::make('dissociateQuery')->table()->bulk())->assertNotified();
+        expect(rawDocument('posts', $kept->getKey())['author_id'])->toBeNull()
+            ->and(rawDocument('posts', $other->getKey())['author_id'])->toBe((string) $this->other->getKey());
+    });
 });

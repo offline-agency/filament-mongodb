@@ -3,9 +3,12 @@
 namespace OfflineAgency\FilamentMongoDB\AutoSync;
 
 use Filament\Actions\Action;
+use Filament\Actions\AssociateAction;
 use Filament\Actions\CreateAction;
 use Filament\Actions\DeleteAction;
 use Filament\Actions\DeleteBulkAction;
+use Filament\Actions\DissociateAction;
+use Filament\Actions\DissociateBulkAction;
 use Filament\Actions\EditAction;
 use Filament\Actions\Events\ActionCalling;
 use Filament\Actions\ForceDeleteAction;
@@ -54,6 +57,10 @@ final class Guards
         ForceDeleteBulkAction::class,
         RestoreAction::class,
         RestoreBulkAction::class,
+        // relation managers: they save the foreign key of the related record (or update it in bulk)
+        AssociateAction::class,
+        DissociateAction::class,
+        DissociateBulkAction::class,
     ];
 
     /**

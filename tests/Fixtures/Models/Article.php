@@ -79,6 +79,11 @@ class Article extends MDModel
         return $this->hasMany(Comment::class, 'article_id');
     }
 
+    public function author(): BelongsTo
+    {
+        return $this->belongsTo(Author::class, 'author_id');
+    }
+
     public function team(): BelongsTo
     {
         return $this->belongsTo(Team::class, 'team_id');

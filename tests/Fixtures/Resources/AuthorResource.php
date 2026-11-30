@@ -31,7 +31,7 @@ class AuthorResource extends Resource
 
     public static function getRelations(): array
     {
-        return [AuthorResource\RelationManagers\PostsRelationManager::class];
+        return [AuthorResource\RelationManagers\PostsRelationManager::class, AuthorResource\RelationManagers\ArticlesRelationManager::class];
     }
 
     public static function getPages(): array

@@ -18,6 +18,11 @@ class Author extends Model
 
     protected $guarded = [];
 
+    public function articles(): HasMany
+    {
+        return $this->hasMany(Article::class, 'author_id');
+    }
+
     public function posts(): HasMany
     {
         return $this->hasMany(Post::class, 'author_id');
