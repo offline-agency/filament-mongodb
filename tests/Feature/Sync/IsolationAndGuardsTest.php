@@ -8,6 +8,7 @@
 
 use Filament\Actions\Testing\TestAction;
 use Filament\Facades\Filament;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use OfflineAgency\FilamentMongoDB\AutoSync\MongoAutoSyncDriver;
 use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
@@ -30,6 +31,7 @@ use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\PostResource;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\PostResource\Pages\CreatePost;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\PostResource\Pages\ListPosts;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\RelationFormArticleResource\Pages\CreateRelationFormArticle;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\RelationFormArticleResource\Pages\EditRelationFormArticle;
 
 use function Pest\Livewire\livewire;
 
@@ -229,4 +231,82 @@ it('leaves malformed or unresolvable calls to Filament', function () {
     livewire(ListGuardedArticles::class)->call('updateTableColumnState', 'status', 404, 'published');
 
     expect(rawDocument('articles', $article->getKey()))->toMatchArray(['title' => 'Untouched', 'status' => 'draft']);
+});
+
+/**
+ * @return array<string, string> comment id => body, read back from MongoDB
+ */
+function storedComments(Article $article): array
+{
+    $comments = [];
+    foreach (DB::connection('mongodb')->getDatabase()->selectCollection('comments')->find(['article_id' => (string) $article->getKey()]) as $comment) {
+        $comments[(string) $comment['_id']] = $comment['body'];
+    }
+    ksort($comments);
+
+    return $comments;
+}
+
+/**
+ * The state of the comments repeater after an edit that changes the first comment, removes the second and adds
+ * a third.
+ *
+ * @return array<string, array<string, string>>
+ */
+function editedComments(Comment $changed): array
+{
+    return ["record-{$changed->getKey()}" => ['body' => 'changed'], 'new-item' => ['body' => 'added']];
+}
+
+it('refuses an edit whose form saves an Auto Sync relationship before Filament writes it', function (?string $component) {
+    $article = Article::query()->create(['title' => 'Kept', 'status' => 'draft']);
+    [$first] = seedRecords(Comment::class, [
+        ['body' => 'first', 'article_id' => (string) $article->getKey()],
+        ['body' => 'second', 'article_id' => (string) $article->getKey()],
+    ]);
+    $before = storedComments($article);
+    expect(Filament::getCurrentPanel()->hasDatabaseTransactions())->toBeFalse();
+
+    $page = livewire(EditRelationFormArticle::class, ['record' => (string) $article->getKey()])
+        ->assertCount('data.comments', 2)
+        ->set('data.title', 'Changed')
+        ->set('data.comments', editedComments($first));
+
+    $save = fn () => $component === null
+        ? $page->call('save')
+        : $page->instance()->saveFormComponentOnly(collect($page->instance()->form->getFlatComponents(withHidden: true))->first(fn ($field) => $field->getName() === $component));
+
+    expect($save)->toThrow(AutoSyncConfigurationException::class, 'uses ->relationship()');
+
+    $page->assertNotNotified();
+    expect(rawDocument('articles', $article->getKey()))->toMatchArray(['title' => 'Kept', 'status' => 'draft'])
+        ->and(storedComments($article))->toBe($before)
+        ->and(Comment::query()->count())->toBe(2)
+        ->and($this->syncEvents)->toBe([]);
+})->with([
+    'save()' => [null],
+    'saveFormComponentOnly() of the relationship' => ['comments'],
+    'saveFormComponentOnly() of another field' => ['title'],
+]);
+
+it('refuses a modal EditAction whose form saves an Auto Sync relationship before Filament writes it', function () {
+    $article = Article::query()->create(['title' => 'Kept', 'status' => 'draft']);
+    [$first] = seedRecords(Comment::class, [
+        ['body' => 'first', 'article_id' => (string) $article->getKey()],
+        ['body' => 'second', 'article_id' => (string) $article->getKey()],
+    ]);
+    $before = storedComments($article);
+
+    $page = livewire(ManageGuardedSimpleArticles::class)
+        ->mountAction(TestAction::make('edit')->table($article))
+        ->assertCount('mountedActions.0.data.comments', 2)
+        ->set('mountedActions.0.data.title', 'Changed')
+        ->set('mountedActions.0.data.comments', editedComments($first));
+
+    expect(fn () => $page->callMountedAction())
+        ->toThrow(AutoSyncConfigurationException::class, 'without Auto Sync');
+
+    expect(rawDocument('articles', $article->getKey()))->toMatchArray(['title' => 'Kept', 'status' => 'draft'])
+        ->and(storedComments($article))->toBe($before)
+        ->and($this->syncEvents)->toBe([]);
 });

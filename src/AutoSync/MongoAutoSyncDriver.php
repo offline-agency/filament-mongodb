@@ -216,7 +216,10 @@ final class MongoAutoSyncDriver
         return $fresh;
     }
 
-    private function guardForm(MDModel $record, ?Schema $form): void
+    /**
+     * Refuses a form that would save an Auto Sync relationship through ->relationship(), outside Auto Sync.
+     */
+    public function guardForm(MDModel $record, ?Schema $form): void
     {
         if ($form === null) {
             return;
