@@ -183,6 +183,7 @@ final class MongoAutoSyncDriver
 
             try {
                 // the `deleted` observer may have stopped before dispatching every background removal
+                $pending->deleted();
                 $pending->finish(dispatchJobs: true);
             } catch (Throwable) {
                 // journaled with its error; the deletion failure is the one reported
@@ -197,6 +198,7 @@ final class MongoAutoSyncDriver
             return false;
         }
 
+        $pending->deleted();
         $pending->finish(dispatchJobs: false);
 
         return true;

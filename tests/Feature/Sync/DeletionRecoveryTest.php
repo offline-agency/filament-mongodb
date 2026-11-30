@@ -8,12 +8,14 @@
 
 use Filament\Actions\Testing\TestAction;
 use Illuminate\Queue\NullQueue;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
 use MongoDB\BSON\ObjectId;
 use OfflineAgency\FilamentMongoDB\AutoSync\MongoAutoSyncDriver;
 use OfflineAgency\FilamentMongoDB\AutoSync\PendingDeletion;
 use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
+use OfflineAgency\FilamentMongoDB\Exceptions\IncompleteDeletionException;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\AutoSync\DatabasePerTenantResolver;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Article;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Category;
@@ -183,12 +185,17 @@ it('finishes the background removals when the queue cannot dispatch them', funct
     expect(traces($article)['copies'])->toBe([]);
 });
 
-it('drops the entry of a record the process never deleted', function () {
+it('drops the entry of a record the process never deleted, once the lease of that deletion has expired', function () {
     $article = linkedArticle('Stopped', [$this->news], $this->news);
     // the process stopped after journaling, before delete()
     PendingDeletion::open($article, ArticleResource::class);
 
     restartApplication();
+    // a record still stored does not prove that its deletion stopped: it may be about to delete it
+    $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('in progress')->assertSuccessful();
+    expect(journal())->toHaveCount(1);
+
+    $this->travel(PendingDeletion::DEFAULT_LEASE_SECONDS + 1)->seconds();
     $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('not deleted')->assertSuccessful();
 
     expect(traces($article))->toBe(['article' => true, 'comments' => 3, 'copies' => ['news.articles', 'news.primary_articles']])
@@ -346,4 +353,308 @@ it('warns when failed background jobs are not kept', function () {
 
     config()->set('queue.failed.driver', 'database-uuids');
     $this->artisan('filament-mongodb:resume-deletions')->doesntExpectOutputToContain('queue.failed.driver')->assertSuccessful();
+});
+
+/**
+ * filament-mongodb:resume-deletions run by another process while this one is paused (inside a model listener).
+ *
+ * @param  array<string, mixed>  $options
+ */
+function resumeElsewhere(array $options = []): string
+{
+    Artisan::call('filament-mongodb:resume-deletions', $options);
+
+    return Artisan::output();
+}
+
+/**
+ * @return array<string, mixed>
+ */
+function rawEntry(): array
+{
+    expect(journal())->toHaveCount(1);
+
+    return journal()[0];
+}
+
+describe('ownership of a journal entry', function () {
+    it('keeps the entry of a deletion that a resume meets before delete(), and finishes its failed cleanup later', function () {
+        $article = linkedArticle('Overlap', [$this->news, $this->tech], $this->news);
+        $other = linkedArticle('Other', [$this->news], $this->tech, comments: 1);
+        $during = null;
+        // the writer is paused after journaling, before the document is deleted: a resume runs on the same entry
+        Article::deleting(function (Article $deleting) use (&$during) {
+            $during = resumeElsewhere();
+            expect(rawDocument('articles', $deleting->getKey()))->not->toBeNull()
+                ->and(rawEntry()['status'])->toBe('deleting');
+        });
+        Comment::deleting(fn (Comment $comment) => $comment->body === 'Overlap 2' ? throw new RuntimeException('child delete failed') : null);
+
+        expect(fn () => livewire(EditArticle::class, ['record' => (string) $article->getKey()])->callAction('delete'))
+            ->toThrow(RuntimeException::class, 'child delete failed');
+
+        expect($during)->toContain('in progress')
+            ->and(rawDocument('articles', $article->getKey()))->toBeNull()
+            ->and(traces($article)['comments'])->toBe(2)
+            ->and(rawEntry())->toMatchArray(['model' => Article::class, 'key' => $article->getAttributes()['id'], 'status' => 'failed', 'lease_until' => null, 'attempts' => 0])
+            ->and(rawEntry()['error'])->toContain('child delete failed');
+
+        restartApplication();
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('finished')->assertSuccessful();
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('No pending deletion')->assertSuccessful();
+
+        expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+            ->and(journal())->toBe([])
+            ->and(traces($other))->toBe(['article' => true, 'comments' => 1, 'copies' => ['news.articles', 'tech.primary_articles']]);
+    });
+
+    it('journals again a deletion whose entry a resume dropped as never deleted, after its lease expired', function () {
+        $article = linkedArticle('Late writer', [$this->news], $this->tech);
+        $during = null;
+        Article::deleting(function () use (&$during) {
+            // the writer stays paused for longer than its lease: the resume takes the stored record as never deleted
+            test()->travel(PendingDeletion::DEFAULT_LEASE_SECONDS + 1)->seconds();
+            $during = resumeElsewhere();
+            expect(journal())->toBe([]);
+        });
+        Comment::deleting(fn () => throw new RuntimeException('child delete failed'));
+
+        expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->delete($article))->toThrow(RuntimeException::class, 'child delete failed');
+
+        // the writer then deleted the record: its entry is back, with the failed cleanup
+        expect($during)->toContain('not deleted')
+            ->and(rawDocument('articles', $article->getKey()))->toBeNull()
+            ->and(rawEntry())->toMatchArray(['status' => 'failed', 'resource' => ArticleResource::class])
+            ->and(traces($article)['comments'])->toBe(3);
+
+        restartApplication();
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('finished')->assertSuccessful();
+        expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+            ->and(journal())->toBe([]);
+    });
+
+    it('lets only one of two resumes claim an entry', function () {
+        $article = linkedArticle('Contended', [$this->news], $this->news);
+        Comment::deleting(fn () => throw new RuntimeException('child delete failed'));
+        expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->delete($article))->toThrow(RuntimeException::class);
+
+        restartApplication();
+        // both workers listed the same entry; the second one runs while the first one is inside the cleanup
+        $listed = rawEntry();
+        $second = null;
+        Comment::deleting(function () use ($listed, &$second) {
+            $second ??= PendingDeletion::resume($listed);
+        });
+
+        expect(PendingDeletion::resume($listed))->toBe('finished')
+            ->and($second)->toBe('in progress')
+            // a worker that listed the entry before it was finished leaves it alone
+            ->and(PendingDeletion::resume($listed))->toBe('changed, skipped')
+            ->and(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+            ->and(journal())->toBe([]);
+    });
+
+    it('never lets a late resume close an entry that a newer operation owns', function () {
+        $article = linkedArticle('Stale worker', [$this->news], $this->news);
+        Comment::deleting(fn () => throw new RuntimeException('child delete failed'));
+        expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->delete($article))->toThrow(RuntimeException::class);
+
+        restartApplication();
+        $phase = 'first';
+        $newer = null;
+        Comment::deleting(function () use (&$phase, &$newer) {
+            if ($phase === 'first') {
+                // the first worker stalls for longer than its lease; a newer worker claims the entry and fails
+                $phase = 'newer';
+                test()->travel(PendingDeletion::DEFAULT_LEASE_SECONDS + 1)->seconds();
+                try {
+                    PendingDeletion::resume(rawEntry());
+                } catch (RuntimeException $exception) {
+                    $newer = $exception->getMessage();
+                }
+                $phase = 'late';
+            } elseif ($phase === 'newer') {
+                throw new RuntimeException('newer worker failed');
+            }
+        });
+
+        $owner = fn () => rawEntry()['operation'];
+        expect(PendingDeletion::resume(rawEntry()))->toBe('finished, taken over')
+            ->and($newer)->toBe('newer worker failed')
+            // the late worker finished the cleanup but did not close the newer operation's entry
+            ->and(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+            ->and(rawEntry())->toMatchArray(['status' => 'failed', 'error' => 'RuntimeException: newer worker failed', 'attempts' => 2])
+            ->and($owner())->toBeInstanceOf(ObjectId::class);
+
+        restartApplication();
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('finished')->assertSuccessful();
+        expect(journal())->toBe([]);
+    });
+
+    it('waits for the lease of a deletion that stopped after delete(), then finishes it', function () {
+        $article = linkedArticle('Stopped after', [$this->news], $this->tech);
+        $pending = PendingDeletion::open($article, ArticleResource::class);
+        $article->delete();
+        $pending->deleted();
+        // the process stops before the cleanup
+
+        restartApplication();
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('in progress')->assertSuccessful();
+        expect(traces($article))->toBe(['article' => false, 'comments' => 3, 'copies' => ['news.articles', 'tech.primary_articles']]);
+
+        $this->travel(PendingDeletion::DEFAULT_LEASE_SECONDS + 1)->seconds();
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('finished')->assertSuccessful();
+        expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+            ->and(journal())->toBe([]);
+    });
+
+    it('honours a configured lease', function () {
+        config()->set('filament-mongodb.deletion_lease_seconds', 30);
+        $article = linkedArticle('Short lease', [$this->news], $this->news);
+        PendingDeletion::open($article, ArticleResource::class);
+
+        $this->travel(29)->seconds();
+        expect(resumeElsewhere())->toContain('in progress');
+        $this->travel(2)->seconds();
+        expect(resumeElsewhere())->toContain('not deleted')
+            ->and(journal())->toBe([]);
+    });
+
+    it('resumes the entries journaled before operations and leases existed', function () {
+        $stored = linkedArticle('Old stored', [$this->news], $this->news);
+        $deleted = linkedArticle('Old deleted', [$this->tech], $this->tech);
+        $deleted->delete();
+        foreach ([$stored, $deleted] as $article) {
+            DB::connection('mongodb')->getDatabase()->selectCollection(PendingDeletion::COLLECTION)->insertOne([
+                'model' => Article::class, 'key' => $article->getAttributes()['id'], 'connection' => 'mongodb', 'context' => null,
+                'resource' => ArticleResource::class, 'attributes' => $article->getAttributes(), 'status' => 'pending', 'error' => null, 'attempts' => 0,
+            ]);
+        }
+
+        restartApplication();
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('not deleted')->expectsOutputToContain('finished')->assertSuccessful();
+
+        expect(traces($stored))->toBe(['article' => true, 'comments' => 3, 'copies' => ['news.articles', 'news.primary_articles']])
+            ->and(traces($deleted))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+            ->and(journal())->toBe([]);
+    });
+
+    it('leaves no entry when the deletion that a resume met is vetoed', function () {
+        $article = linkedArticle('Vetoed meanwhile', [$this->news], $this->news);
+        $during = null;
+        Article::deleting(function () use (&$during) {
+            $during = resumeElsewhere();
+
+            return false;
+        });
+
+        expect(MongoAutoSyncDriver::forResource(ArticleResource::class)->delete($article))->toBeFalse()
+            ->and($during)->toContain('in progress')
+            ->and(traces($article))->toBe(['article' => true, 'comments' => 3, 'copies' => ['news.articles', 'news.primary_articles']])
+            ->and(journal())->toBe([]);
+    });
+
+    it('keeps the entry of a soft deletion that a resume met, and finishes it without restoring the record', function () {
+        $article = linkedArticle('Soft overlap', [$this->news], $this->tech);
+        $during = null;
+        TrashableArticle::deleting(function () use (&$during) {
+            $during = resumeElsewhere();
+        });
+        Comment::deleting(fn () => throw new RuntimeException('child delete failed'));
+
+        expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->delete(TrashableArticle::query()->find($article->getKey())))
+            ->toThrow(RuntimeException::class);
+
+        expect($during)->toContain('in progress')
+            ->and(rawDocument('articles', $article->getKey())['deleted_at'])->not->toBeNull()
+            ->and(rawEntry())->toMatchArray(['model' => TrashableArticle::class, 'status' => 'failed']);
+
+        restartApplication();
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('finished')->assertSuccessful();
+
+        expect(rawDocument('articles', $article->getKey())['deleted_at'])->not->toBeNull()
+            ->and(traces($article)['comments'])->toBe(0)
+            ->and(traces($article)['copies'])->toBe([])
+            ->and(journal())->toBe([]);
+    });
+
+    it('keeps the entry of a tenant deletion that a resume of that tenant met', function () {
+        config()->set('laravel-mongo-auto-sync.context_resolver', DatabasePerTenantResolver::class);
+        $resolver = new DatabasePerTenantResolver;
+
+        try {
+            $article = $resolver->run('acme', function () {
+                $news = Category::query()->create(['name' => 'News', 'slug' => 'news']);
+                $article = linkedArticle('Tenant overlap', [$news], $news);
+                $during = null;
+                Article::deleting(function () use (&$during) {
+                    $during = resumeElsewhere(['--tenant' => ['acme']]);
+                });
+                Comment::deleting(fn () => throw new RuntimeException('child delete failed'));
+
+                expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->delete($article))->toThrow(RuntimeException::class);
+                expect($during)->toContain('in progress')
+                    ->and(rawEntry())->toMatchArray(['status' => 'failed', 'context' => ['connection' => 'mongodb', 'database' => DatabasePerTenantResolver::database('acme'), 'tenant' => 'acme']]);
+
+                return $article;
+            });
+            expect(journal())->toBe([]);
+
+            restartApplication();
+            config()->set('laravel-mongo-auto-sync.context_resolver', DatabasePerTenantResolver::class);
+            $this->artisan('filament-mongodb:resume-deletions', ['--tenant' => ['acme']])->expectsOutputToContain('finished')->assertSuccessful();
+
+            $resolver->run('acme', fn () => expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+                ->and(journal())->toBe([]));
+        } finally {
+            $resolver->run('acme', fn () => DB::connection('mongodb')->getDatabase()->drop());
+        }
+    });
+});
+
+describe('a child whose deletion is vetoed', function () {
+    it('reports an incomplete deletion and keeps it pending until the veto is lifted', function () {
+        $article = linkedArticle('Veto', [$this->news, $this->tech], $this->news, comments: 2);
+        $other = linkedArticle('Other', [$this->news], $this->tech, comments: 1);
+        $vetoedKey = Comment::query()->where('body', 'Veto 2')->sole()->getAttributes()['id'];
+        // the first child is deleted, the listener of the second one returns false
+        Comment::deleting(fn (Comment $comment) => $comment->body === 'Veto 2' ? false : null);
+
+        expect(fn () => livewire(EditArticle::class, ['record' => (string) $article->getKey()])->callAction('delete'))
+            ->toThrow(IncompleteDeletionException::class, "the referenced children comments [{$vetoedKey}] were not deleted");
+
+        expect(rawDocument('articles', $article->getKey()))->toBeNull()
+            ->and(traces($article))->toBe(['article' => false, 'comments' => 1, 'copies' => []])
+            ->and(rawDocument('comments', $vetoedKey)['body'])->toBe('Veto 2')
+            ->and(rawEntry())->toMatchArray(['status' => 'failed', 'lease_until' => null])
+            ->and(rawEntry()['error'])->toStartWith(IncompleteDeletionException::class.': The deletion of '.Article::class);
+
+        // a resume while the veto still holds: still incomplete, still pending
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('is incomplete')->assertFailed();
+        expect(rawEntry())->toMatchArray(['status' => 'failed', 'attempts' => 1])
+            ->and(traces($article)['comments'])->toBe(1);
+
+        restartApplication(); // the veto is lifted
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('finished')->assertSuccessful();
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('No pending deletion')->assertSuccessful();
+
+        expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+            ->and(journal())->toBe([])
+            ->and(traces($other))->toBe(['article' => true, 'comments' => 1, 'copies' => ['news.articles', 'tech.primary_articles']]);
+    });
+
+    it('reports a vetoed child of a bulk deletion as a failed record', function () {
+        $vetoed = linkedArticle('Bulk veto', [$this->news], $this->news, comments: 1);
+        $clean = linkedArticle('Bulk clean', [$this->tech], $this->tech, comments: 1);
+        Comment::deleting(fn (Comment $comment) => $comment->body === 'Bulk veto 1' ? false : null);
+
+        livewire(ListArticles::class)
+            ->selectTableRecords([(string) $vetoed->getKey(), (string) $clean->getKey()])
+            ->callAction(TestAction::make('delete')->table()->bulk())
+            ->assertNotified(trans_choice('filament-actions::delete.multiple.notifications.deleted_partial.title', 1, ['count' => 1, 'total' => 2]));
+
+        expect(traces($vetoed))->toBe(['article' => false, 'comments' => 1, 'copies' => []])
+            ->and(traces($clean))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+            ->and(rawEntry()['key'])->toEqual($vetoed->getAttributes()['id']);
+    });
 });
