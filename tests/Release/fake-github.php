@@ -6,7 +6,7 @@
  */
 
 $stateFile = getenv('FAKE_GITHUB_STATE');
-$state = is_file($stateFile) ? json_decode(file_get_contents($stateFile), true) : ['refs' => [], 'releases' => [], 'assets' => [], 'pulls' => [], 'statuses' => []];
+$state = (is_file($stateFile) ? json_decode(file_get_contents($stateFile), true) : []) + ['refs' => [], 'releases' => [], 'assets' => [], 'pulls' => [], 'statuses' => []];
 // pull requests seeded by the test: [{number, merge_commit_sha, merged_at, base, labels, title, body}]
 if (($state['pulls'] ?? []) === [] && is_file((string) getenv('FAKE_GITHUB_PULLS'))) {
     $state['pulls'] = json_decode(file_get_contents(getenv('FAKE_GITHUB_PULLS')), true);
@@ -87,7 +87,21 @@ if ($method === 'GET' && preg_match('#^/repos/acme/pkg/commits/([0-9a-f]{40})/pu
     return $respond(200, array_values(array_filter($state['pulls'] ?? [], fn ($pr) => in_array($m[1], $pr['commits'] ?? [$pr['merge_commit_sha']], true))));
 }
 if ($method === 'GET' && preg_match('#^/repos/acme/pkg/commits/([0-9a-f]{40})/statuses$#', $path, $m)) {
-    return $respond(200, array_reverse($state['statuses'][$m[1]] ?? []));
+    // paginated as GitHub does: newest first, per_page (default 30, at most 100), page from 1, Link rel="next"
+    $all = array_reverse($state['statuses'][$m[1]] ?? []);
+    $perPage = min(100, max(1, (int) ($_GET['per_page'] ?? 30)));
+    $page = max(1, (int) ($_GET['page'] ?? 1));
+    $state['status_pages_read'][$m[1]][] = $page;
+    if (in_array($page, $state['failing_status_pages'] ?? [], true)) {
+        return $respond(502, ['message' => 'Bad Gateway']);
+    }
+    $pages = max(1, (int) ceil(count($all) / $perPage));
+    if ($page < $pages) {
+        $url = fn (int $to) => "http://{$_SERVER['HTTP_HOST']}{$path}?per_page={$perPage}&page={$to}";
+        header(sprintf('Link: <%s>; rel="next", <%s>; rel="last"', $url($page + 1), $url($pages)));
+    }
+
+    return $respond(200, array_slice($all, ($page - 1) * $perPage, $perPage));
 }
 if ($method === 'POST' && preg_match('#^/repos/acme/pkg/statuses/([0-9a-f]{40})$#', $path, $m)) {
     $state['statuses'][$m[1]][] = $body;

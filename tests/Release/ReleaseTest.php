@@ -568,6 +568,31 @@ function githubWithHistory(array $repo, array $env = []): array
     return [$server, $state, $apiEnv];
 }
 
+/**
+ * Appends commit statuses, oldest first, to the state of the fake API.
+ *
+ * @param  list<array<string, string>>  $statuses
+ */
+function seedStatuses(string $stateFile, string $sha, array $statuses): void
+{
+    $state = is_file($stateFile) ? json_decode(file_get_contents($stateFile), true) : [];
+    $state['statuses'][$sha] = [...$state['statuses'][$sha] ?? [], ...$statuses];
+    file_put_contents($stateFile, json_encode($state));
+}
+
+function ciStatus(string $state): array
+{
+    return ['state' => $state, 'context' => 'release/ci', 'description' => "seeded {$state}"];
+}
+
+/**
+ * @return list<array<string, string>>
+ */
+function otherStatuses(int $count): array
+{
+    return array_map(fn (int $i) => ['state' => 'success', 'context' => "other/check-{$i}"], range(1, $count));
+}
+
 function reconcileWithApi(array $repo, array $env, array $args = []): array
 {
     return runRelease(['reconcile', '--history', $repo['remote'], '--main', 'main', ...$args], $env);
@@ -613,6 +638,79 @@ describe('GitHub API adapter', function () {
         runRelease(['record', '--sha', $this->a, '--result', 'failure'], $this->env);
 
         expect(reconcileWithApi($this->repo, $this->env)[1])->toStartWith("v0.1.0={$this->a} #7\nblocked=#8");
+    });
+
+    it('reads an older supersede on the second page of statuses and releases the next merge in order', function () {
+        // newest first: page 1 is the newer passing run and 99 other contexts, page 2 the maintainers' supersede
+        seedStatuses($this->state, $this->a, [ciStatus('error'), ...otherStatuses(99), ciStatus('success')]);
+        runRelease(['record', '--sha', $this->b, '--result', 'success'], $this->env);
+
+        [$code, $out, $err] = reconcileWithApi($this->repo, $this->env);
+        $state = json_decode(file_get_contents($this->state), true);
+
+        expect($code)->toBe(0, $err)->and($out)->toBe("v0.1.0={$this->b} #8\n")
+            ->and($err)->toContain("#7 {$this->a}: superseded by the maintainers, never released")
+            ->and($state['refs'])->toBe(['v0.1.0' => $this->b])
+            ->and(array_keys($state['releases']))->toBe(['v0.1.0'])
+            ->and($state['status_pages_read'][$this->a])->toBe([1, 2]);
+
+        // the rerun neither releases the superseded merge nor repeats the release of the next one
+        [$code, $out] = reconcileWithApi($this->repo, $this->env);
+        expect($code)->toBe(0)->and($out)->toBe('')
+            ->and(json_decode(file_get_contents($this->state), true)['refs'])->toBe(['v0.1.0' => $this->b]);
+    });
+
+    it('finds a passing run that only a later page of statuses holds', function () {
+        seedStatuses($this->state, $this->a, [ciStatus('success'), ...otherStatuses(150)]);
+
+        [$code, $out, $err] = reconcileWithApi($this->repo, $this->env);
+
+        expect($code)->toBe(0, $err)->and($out)->toStartWith("v0.1.0={$this->a} #7\nblocked=#8")
+            ->and(json_decode(file_get_contents($this->state), true)['status_pages_read'][$this->a])->toBe([1, 2]);
+    });
+
+    it('waits at a merge whose statuses, over several pages, have no release/ci context', function () {
+        seedStatuses($this->state, $this->a, otherStatuses(201));
+
+        [$code, $out] = reconcileWithApi($this->repo, $this->env);
+
+        expect($code)->toBe(0)->and($out)->toStartWith("blocked=#7 {$this->a}: CI on the merge commit has not reported yet")
+            ->and(json_decode(file_get_contents($this->state), true)['refs'])->toBe([])
+            ->and(json_decode(file_get_contents($this->state), true)['status_pages_read'][$this->a])->toBe([1, 2, 3]);
+    });
+
+    it('reads exactly 100 statuses in one page, the oldest included', function () {
+        // the supersede is the 100th, the last status of the only page
+        seedStatuses($this->state, $this->a, [ciStatus('error'), ...otherStatuses(98), ciStatus('success')]);
+        runRelease(['record', '--sha', $this->b, '--result', 'success'], $this->env);
+
+        [$code, $out, $err] = reconcileWithApi($this->repo, $this->env);
+
+        expect($code)->toBe(0, $err)->and($out)->toBe("v0.1.0={$this->b} #8\n")
+            ->and($err)->toContain("#7 {$this->a}: superseded by the maintainers")
+            ->and(json_decode(file_get_contents($this->state), true)['status_pages_read'][$this->a])->toBe([1]);
+    });
+
+    it('publishes nothing at a merge whose later page of statuses fails, and completes on the retry', function () {
+        seedStatuses($this->state, $this->a, [ciStatus('error'), ...otherStatuses(99), ciStatus('success')]);
+        runRelease(['record', '--sha', $this->b, '--result', 'success'], $this->env);
+        $state = json_decode(file_get_contents($this->state), true);
+        file_put_contents($this->state, json_encode(['failing_status_pages' => [2]] + $state));
+
+        [$code, $out, $err] = reconcileWithApi($this->repo, $this->env);
+        $state = json_decode(file_get_contents($this->state), true);
+
+        expect($code)->toBe(1)->and($out)->toBe('')
+            ->and($err)->toContain("read the statuses of {$this->a} (page 2) answered HTTP 502")
+            ->and($state['refs'] ?? [])->toBe([])
+            ->and($state['releases'] ?? [])->toBe([]);
+
+        unset($state['failing_status_pages']);
+        file_put_contents($this->state, json_encode($state));
+
+        [$code, $out, $err] = reconcileWithApi($this->repo, $this->env);
+        expect($code)->toBe(0, $err)->and($out)->toBe("v0.1.0={$this->b} #8\n")
+            ->and(json_decode(file_get_contents($this->state), true)['refs'])->toBe(['v0.1.0' => $this->b]);
     });
 
     it('skips a commit whose only pull request is not merged at that commit', function () {

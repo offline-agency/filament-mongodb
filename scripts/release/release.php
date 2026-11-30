@@ -40,6 +40,9 @@ namespace OfflineAgency\FilamentMongoDB\Release;
 use RuntimeException;
 
 const MAX_ATTEMPTS = 5;
+
+// commit statuses read per merge commit: 100 pages of 100, beyond GitHub's own limit of 1000 per context
+const MAX_STATUS_PAGES = 100;
 const LABELS = ['release:major' => 'major', 'release:minor' => 'minor', 'release:patch' => 'patch'];
 
 final class ReleaseError extends RuntimeException {}
@@ -68,7 +71,6 @@ interface Remote
      */
     public function pullRequestFor(string $sha): ?array;
 
-    /** The latest `release/ci` state of the commit (success, failure, pending, error), or null. */
     /** The effective release/ci state of a commit, from every status ever recorded for it (see effectiveState()). */
     public function ciState(string $sha): ?string;
 
@@ -590,18 +592,46 @@ final class GitHubRemote implements Remote
 
     public function ciState(string $sha): ?string
     {
-        [$status, $statuses] = $this->request('GET', "/repos/{$this->repository}/commits/{$sha}/statuses?per_page=100");
-        $this->expect($status, [200], "read the statuses of {$sha}");
-
-        // newest first; the release workflow posts a handful per commit, well below one page
+        // newest first, at most 100 per page: a maintainer's older supersede can sit on any later page, so every
+        // page is read; a page that cannot be read fails the run before anything is published for this merge
         $states = [];
-        foreach ($statuses as $commitStatus) {
-            if (($commitStatus['context'] ?? null) === CI_CONTEXT) {
-                $states[] = (string) $commitStatus['state'];
+        $url = "/repos/{$this->repository}/commits/{$sha}/statuses?per_page=100";
+        for ($page = 1; $url !== null; $page++) {
+            if ($page > MAX_STATUS_PAGES) {
+                throw new ReleaseError("GitHub API: the statuses of {$sha} span more than ".MAX_STATUS_PAGES.' pages: not all read, nothing published.');
             }
+            [$status, $statuses, $headers] = $this->request('GET', $url);
+            $this->expect($status, [200], "read the statuses of {$sha} (page {$page})");
+            if (! is_array($statuses)) {
+                throw new ReleaseError("GitHub API: read the statuses of {$sha} (page {$page}) returned no list.");
+            }
+
+            foreach ($statuses as $commitStatus) {
+                if (($commitStatus['context'] ?? null) === CI_CONTEXT) {
+                    $states[] = (string) $commitStatus['state'];
+                }
+            }
+
+            $url = self::nextPage($headers);
         }
 
         return effectiveState($states);
+    }
+
+    /**
+     * The rel="next" URL of a paginated answer (RFC 8288 Link header), or null on its last page.
+     *
+     * @param  list<string>  $headers
+     */
+    private static function nextPage(array $headers): ?string
+    {
+        foreach ($headers as $header) {
+            if (preg_match('/^link:(.*)$/i', $header, $link) && preg_match('/<([^>]+)>\s*;\s*rel="?next"?/i', $link[1], $next)) {
+                return $next[1];
+            }
+        }
+
+        return null;
     }
 
     public function recordCi(string $sha, string $state, string $description): void
@@ -621,7 +651,7 @@ final class GitHubRemote implements Remote
     }
 
     /**
-     * @return array{0: int, 1: mixed}
+     * @return array{0: int, 1: mixed, 2: list<string>} the HTTP status, the decoded body and the response headers
      */
     private function request(string $method, string $path, mixed $body = null, string $type = 'application/json'): array
     {
@@ -639,12 +669,14 @@ final class GitHubRemote implements Remote
             'content' => $body === null ? null : (is_string($body) ? $body : json_encode($body)),
         ]]);
         $response = @file_get_contents($url, false, $context);
-        $status = isset($http_response_header[0]) && preg_match('/\s(\d{3})\s?/', $http_response_header[0], $m) ? (int) $m[1] : 0;
+        // the status line, then the headers (PHP 8.4+; the release workflow runs PHP 8.5)
+        $headers = http_get_last_response_headers() ?? [];
+        $status = isset($headers[0]) && preg_match('/\s(\d{3})\s?/', $headers[0], $m) ? (int) $m[1] : 0;
         if ($status === 0) {
             throw new ReleaseError("GitHub API: {$method} {$path} did not answer.");
         }
 
-        return [$status, json_decode((string) $response, true)];
+        return [$status, json_decode((string) $response, true), array_slice($headers, 1)];
     }
 }
 
