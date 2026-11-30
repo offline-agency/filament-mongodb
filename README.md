@@ -16,7 +16,7 @@ The package is tested against exactly one combination. The CI runs it on every p
 | Filament | 5.12.1 (lock and declared minimum), latest 5.x (standard consumer) |
 | Livewire | 4.4.10 |
 | mongodb/laravel-mongodb | 5.12.2, `ext-mongodb` 2.5 |
-| offline-agency/laravel-mongo-auto-sync | `dev-develop` at `2f7ce7aed0d8ee152ac1e29fe2757b74f2ee3166` |
+| offline-agency/laravel-mongo-auto-sync | `dev-develop` at `4083c96f5c64193189405c8d8110790a7364f3de` (the typed integer keys fix, on its `fix/typed-integer-ids` branch until it is merged into `develop`) |
 | MongoDB server | 8.0 |
 
 Composer requires `filament/filament: ^5.12.1`. Every earlier 5.x release is affected by the Filament security advisories of 28 November 2026 (among them a mounted action authorization bypass), and Composer refuses to install those releases by default. The standard consumer runs on 5.12.1 and on the latest 5.x release, and checks that 5.12.0 is rejected by the constraint itself.
@@ -37,7 +37,7 @@ For the sync path, also install Auto Sync. It has no stable release with this AP
 composer require offline-agency/laravel-mongo-auto-sync:dev-develop
 ```
 
-To reproduce a tested state, pin the commit from the release notes, for example `dev-develop#2f7ce7aed0d8ee152ac1e29fe2757b74f2ee3166`.
+To reproduce a tested state, pin the commit from the release notes, for example `dev-develop#4083c96f5c64193189405c8d8110790a7364f3de`. Integer keys (below) need that commit or a later one: an earlier Auto Sync refuses an integer `ref_id` before writing.
 
 ### Panel registration
 
@@ -215,6 +215,8 @@ The traits override only `handleRecordCreation()` and `handleRecordUpdate()`. Th
 - **Unchanged.** Sending the same ids keeps the links.
 - **Explicit clear.** `[]`, `null` or `''` clears the relationship and removes the copies.
 - **Relationship values.** The form holds ids. The bridge reads the selected targets in one query and builds the mini documents Auto Sync expects. For an `EmbedsOne` / `EmbedsMany` relationship with a target, every representation is accepted and resolved the same way: a list of ids (strings, integers or `ObjectId`), one id, a document with `ref_id`, a list of such documents (also keyed by item, as a Repeater holds them), or any of these as a JSON string (a JSON list, object or single id). Only the `ref_id` of a document is read: its other fields are ignored and the copy is rebuilt from the stored target. Duplicates are removed keeping the first occurrence; an `EmbedsOne` with more than one distinct id, an empty or non-scalar reference, and a document without `ref_id` (including an empty JSON object) are errors: the values of such a document are never read as references. A relationship without a target (for example `HasMany` comments) keeps its documents or JSON as sent. The query is the target Resource's `getEloquentQuery()` in the current panel (its tenant scope and your own restrictions), or the target model's query with its global scopes when the panel has no Resource for it. The target Resource is chosen with the same rule as above: a synchronised one wins over a native one. An id outside that query is a validation error on the field, even if the form's options listed it.
+
+  Keys keep their BSON type: the integer `123` and the string `"123"` are two targets, and the copy stores the `ref_id` with the type of the stored target (an `ObjectId` is shown in the form as its hexadecimal string, as before). In JSON (a JSON list, object or string), each id has its own type and is resolved as typed. In form state it has none: Filament's `Select` turns a decimal string without leading zeros into an integer, and the browser sends strings. Such a value therefore matches both the integer and the string key; when the target query holds only one of them, that one is selected, with its stored type (this also repairs a copy that an earlier version stored with the string form of an integer key); when it holds both, the value is ambiguous and refused before writing, with a validation error on the field. Exclude one twin from the target Resource's query, or send JSON, to select it. A string with a leading zero (`"0123"`) is always a string.
 - **No double save.**
   - A form component with `->relationship()` on an Auto Sync relationship is refused before writing, because Filament would save it a second time outside Auto Sync.
   - A field that is neither in `$items` nor in `$mongoRelation` is refused, because Auto Sync would drop it silently.

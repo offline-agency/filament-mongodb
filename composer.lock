@@ -9853,12 +9853,12 @@
             "source": {
                 "type": "git",
                 "url": "https://github.com/offline-agency/laravel-mongo-auto-sync.git",
-                "reference": "2f7ce7aed0d8ee152ac1e29fe2757b74f2ee3166"
+                "reference": "4083c96f5c64193189405c8d8110790a7364f3de"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/offline-agency/laravel-mongo-auto-sync/zipball/2f7ce7aed0d8ee152ac1e29fe2757b74f2ee3166",
-                "reference": "2f7ce7aed0d8ee152ac1e29fe2757b74f2ee3166",
+                "url": "https://api.github.com/repos/offline-agency/laravel-mongo-auto-sync/zipball/4083c96f5c64193189405c8d8110790a7364f3de",
+                "reference": "4083c96f5c64193189405c8d8110790a7364f3de",
                 "shasum": ""
             },
             "require": {

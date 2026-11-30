@@ -75,7 +75,7 @@ final class RelationshipPayload
                 continue;
             }
 
-            $ids = SyncHelper::refIds($data[$key]);
+            $ids = self::storedIds($data[$key]);
             $data[$key] = $relation['type'] === 'EmbedsMany' ? $ids : ($ids[0] ?? null);
         }
 
@@ -129,13 +129,16 @@ final class RelationshipPayload
      */
     private static function encodeTargets(MDModel $model, string $key, array $relation, mixed $value, string $errorKey): string
     {
+        // JSON (a list, a document or a JSON string) carries the type of each id; form state does not
+        $typed = false;
+
         if (is_string($value)) {
-            // JSON: a list, a document (object) or one id; anything else is an id as typed
-            $decoded = json_decode($value, true);
-            $isObject = str_starts_with(ltrim($value), '{');
+            // any other string ("123", a hexadecimal ObjectId) is an id as typed, never a number
+            $decoded = in_array(ltrim($value)[0] ?? '', ['[', '{', '"'], true) ? json_decode($value, true) : null;
+            $typed = is_array($decoded) || is_string($decoded);
             $value = match (true) {
-                is_array($decoded) && $isObject && $decoded === [] => throw self::invalidReference($errorKey),
-                is_array($decoded), is_string($decoded), is_int($decoded) => $decoded,
+                $decoded === [] && str_starts_with(ltrim($value), '{') => throw self::invalidReference($errorKey),
+                $typed => $decoded,
                 default => $value,
             };
         }
@@ -155,22 +158,75 @@ final class RelationshipPayload
         foreach (is_array($value) ? $value : [$value] as $item) {
             $ids[] = self::referenceId(is_array($item) ? ($item['ref_id'] ?? null) : $item, $errorKey);
         }
-        $ids = array_values(array_unique($ids));
 
-        if ($relation['type'] === 'EmbedsOne' && count($ids) > 1) {
+        // in form state 123 and "123" are one value (see candidates())
+        $values = array_unique(array_map(static fn (int|string $id): string => self::identity(self::candidates($id, $typed)[0]), $ids));
+        if ($relation['type'] === 'EmbedsOne' && count($values) > 1) {
             throw AutoSyncConfigurationException::unsupportedRelationshipValue($model::class, $key, 'an EmbedsOne / HasOne relationship takes a single value.');
         }
 
-        return (string) json_encode(self::miniDocuments($relation, $ids, $errorKey));
+        return (string) json_encode(self::miniDocuments($relation, $ids, $typed, $errorKey));
     }
 
-    private static function referenceId(mixed $id, string $errorKey): string
+    /**
+     * The keys an id can stand for. A JSON id has its own type. In form state, the integer 123 and the string
+     * "123" are the same value: Filament's Select casts a decimal string without leading zeros to an integer, and
+     * the browser sends strings; such an id stands for both keys, and resolves to the one the target query holds.
+     *
+     * @return list<int|string>
+     */
+    private static function candidates(int|string $id, bool $typed): array
     {
-        if ((is_string($id) && $id !== '') || is_int($id) || $id instanceof ObjectId) {
-            return (string) $id;
+        if ($typed) {
+            return [$id];
         }
 
-        throw self::invalidReference($errorKey);
+        $digits = (string) $id;
+        $isDecimal = ctype_digit($digits) && ($digits === '0' || $digits[0] !== '0') && (strlen($digits) < 19 || (strlen($digits) === 19 && strcmp($digits, (string) PHP_INT_MAX) <= 0));
+
+        return $isDecimal ? [(int) $digits, $digits] : [$id];
+    }
+
+    /**
+     * A reference with its type: an integer stays an integer and a string a string; an ObjectId is read as its
+     * hexadecimal string, the form the select holds (laravel-mongodb stores such a string as the ObjectId).
+     */
+    private static function referenceId(mixed $id, string $errorKey): int|string
+    {
+        return match (true) {
+            is_string($id) && $id !== '', is_int($id) => $id,
+            $id instanceof ObjectId => (string) $id,
+            default => throw self::invalidReference($errorKey),
+        };
+    }
+
+    /**
+     * The key of an id by BSON type and value, for deduplication and lookup.
+     */
+    private static function identity(int|string $id): string
+    {
+        return get_debug_type($id).':'.$id;
+    }
+
+    /**
+     * The ref_id values of the stored copies of a relationship (null, one copy or a list), with their type.
+     *
+     * @return list<int|string>
+     */
+    private static function storedIds(mixed $value): array
+    {
+        $copies = is_array($value) && array_key_exists('ref_id', $value) ? [$value] : (is_iterable($value) ? $value : []);
+
+        $ids = [];
+        foreach ($copies as $copy) {
+            $id = is_array($copy) ? ($copy['ref_id'] ?? null) : null;
+            $id = $id instanceof ObjectId ? (string) $id : $id;
+            if ((is_string($id) && $id !== '') || is_int($id)) {
+                $ids[self::identity($id)] ??= $id;
+            }
+        }
+
+        return array_values($ids);
     }
 
     private static function invalidReference(string $errorKey): ValidationException
@@ -179,38 +235,63 @@ final class RelationshipPayload
     }
 
     /**
+     * The mini documents of the selected targets, rebuilt from the stored targets, distinct and in the order chosen.
+     *
      * @param  array<string, mixed>  $relation
-     * @param  list<string>  $ids  distinct, in the order chosen in the form
+     * @param  list<int|string>  $ids  as submitted
      * @return list<array<string, mixed>>
+     *
+     * @throws ValidationException when an id matches no target, or both the integer and the string key in form state
      */
-    private static function miniDocuments(array $relation, array $ids, string $errorKey): array
+    private static function miniDocuments(array $relation, array $ids, bool $typed, string $errorKey): array
     {
         /** @var class-string<MDModel> $targetClass */
         $targetClass = $relation['modelTarget'];
         /** @var class-string<MDModel> $miniClass */
         $miniClass = $relation['model'];
 
-        // one read for all the targets, through the query that the target's Resource grants in this panel (its
-        // tenant scope and its own getEloquentQuery() restrictions); without one, the model's global scopes
-        $targets = self::targetQuery($targetClass)->whereKey($ids)->get()->keyBy(static fn (Model $target): string => self::key($target));
+        $lookup = [];
+        foreach ($ids as $id) {
+            foreach (self::candidates($id, $typed) as $candidate) {
+                $lookup[self::identity($candidate)] = $candidate;
+            }
+        }
 
-        if (count($targets) !== count($ids)) {
-            throw self::invalidReference($errorKey);
+        // one read for all the targets, through the query that the target's Resource grants in this panel (its
+        // tenant scope and its own getEloquentQuery() restrictions); without one, the model's global scopes.
+        // The keys are compared with their type: whereKey() would cast them to the model's key type ("123" for
+        // 123), while laravel-mongodb keeps the type of a value compared with _id (a 24-hexadecimal string is
+        // read as the ObjectId it stands for).
+        $query = self::targetQuery($targetClass);
+        $keyName = $query->getModel()->getKeyName();
+        $targets = $query->whereIn(in_array($keyName, ['id', '_id'], true) ? '_id' : $keyName, array_values($lookup))->get()
+            ->keyBy(static fn (Model $target): string => self::identity(self::key($target)));
+
+        // distinct by stored key, with its BSON type: the integer 123 and the string "123" are two targets
+        $selected = [];
+        foreach ($ids as $id) {
+            $found = array_values(array_filter(array_map(static fn (int|string $candidate): ?Model => $targets->get(self::identity($candidate)), self::candidates($id, $typed))));
+
+            if ($found === []) {
+                throw self::invalidReference($errorKey);
+            }
+            if (count($found) > 1) {
+                throw ValidationException::withMessages([$errorKey => sprintf('The selected %s is ambiguous: both the integer key %2$s and the string key "%2$s" exist, and the form cannot tell them apart.', $errorKey, $id)]);
+            }
+
+            $selected[self::identity(self::key($found[0]))] ??= $found[0];
         }
 
         $fields = array_keys((new $miniClass)->getItems());
 
-        // keep the order chosen in the form
-        return array_map(static function (string $id) use ($targets, $fields): array {
-            /** @var Model $target */
-            $target = $targets[$id];
+        return array_values(array_map(static function (Model $target) use ($fields): array {
             $document = [];
             foreach ($fields as $field) {
-                $document[$field] = $field === 'ref_id' ? $id : self::plain($target->getAttribute($field));
+                $document[$field] = $field === 'ref_id' ? self::key($target) : self::plain($target->getAttribute($field));
             }
 
             return $document;
-        }, $ids);
+        }, $selected));
     }
 
     /**
@@ -225,11 +306,14 @@ final class RelationshipPayload
         return $resource === null ? $targetClass::query() : $resource::getEloquentQuery();
     }
 
-    private static function key(Model $model): string
+    /**
+     * The stored key of a target with its type (an ObjectId as its hexadecimal string).
+     */
+    private static function key(Model $model): int|string
     {
-        $key = $model->getKey();
+        $key = $model->getAttributes()[$model->getKeyName()] ?? null;
 
-        return is_scalar($key) || $key instanceof ObjectId ? (string) $key : '';
+        return is_int($key) ? $key : SyncHelper::toString($key);
     }
 
     /**

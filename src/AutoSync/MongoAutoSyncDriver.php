@@ -6,6 +6,7 @@ use Filament\Facades\Filament;
 use Filament\Resources\Pages\Page as ResourcePage;
 use Filament\Resources\Resource;
 use Filament\Schemas\Schema;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Http\Request;
@@ -205,15 +206,28 @@ final class MongoAutoSyncDriver
     }
 
     /**
-     * Whether the record is still stored and not soft-deleted.
+     * Whether the record is still stored and not soft-deleted. The record is read by its key as stored, with its
+     * BSON type: find() casts the key with the model's key type and would read the string "123" for the integer
+     * 123. Global scopes are left out (a record outside them is still stored), soft deletes are checked here.
      *
      * @internal
      */
     public static function isStored(MDModel $record): bool
     {
-        $stored = $record->newQueryWithoutScopes()->find($record->getKey());
+        $stored = self::storedQuery($record)->first();
 
         return $stored instanceof MDModel && ! (method_exists($stored, 'trashed') && $stored->trashed());
+    }
+
+    /**
+     * @return Builder<MDModel>
+     */
+    private static function storedQuery(MDModel $record): Builder
+    {
+        $field = in_array($record->getKeyName(), ['id', '_id'], true) ? '_id' : $record->getKeyName();
+
+        // laravel-mongodb keeps the type of a value compared with _id (only a 24-hexadecimal string becomes an ObjectId)
+        return $record->newQueryWithoutScopes()->where($field, PendingDeletion::key($record));
     }
 
     /**
@@ -229,7 +243,7 @@ final class MongoAutoSyncDriver
         }
 
         /** @var MDModel $fresh */
-        $fresh = $record->newQueryWithoutScopes()->findOrFail($record->getKey());
+        $fresh = self::storedQuery($record)->firstOrFail();
 
         return $fresh;
     }
