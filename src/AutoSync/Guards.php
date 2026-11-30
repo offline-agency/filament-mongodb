@@ -3,10 +3,12 @@
 namespace OfflineAgency\FilamentMongoDB\AutoSync;
 
 use Filament\Actions\Action;
+use Filament\Actions\Contracts\HasActions;
 use Filament\Actions\CreateAction;
 use Filament\Actions\DeleteAction;
 use Filament\Actions\DeleteBulkAction;
 use Filament\Actions\EditAction;
+use Filament\Actions\Exceptions\ActionNotResolvableException;
 use Filament\Actions\ForceDeleteAction;
 use Filament\Actions\ForceDeleteBulkAction;
 use Filament\Actions\ReplicateAction;
@@ -21,19 +23,21 @@ use Filament\Tables\Columns\Column;
 use Filament\Tables\Columns\SelectColumn;
 use Filament\Tables\Columns\TextInputColumn;
 use Filament\Tables\Columns\ToggleColumn;
+use Filament\Tables\Contracts\HasTable;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Arr;
 use OfflineAgency\FilamentMongoDB\Actions\SyncedDeleteAction;
 use OfflineAgency\FilamentMongoDB\Actions\SyncedDeleteBulkAction;
 use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
 use OfflineAgency\FilamentMongoDB\Resources\Pages\Concerns\CreatesWithMongoAutoSync;
 use OfflineAgency\FilamentMongoDB\Resources\Pages\Concerns\EditsWithMongoAutoSync;
+use ReflectionMethod;
+
+use function Livewire\on;
 
 /**
  * Refuses, before anything is written, the Filament entry points that would write a record of a synchronised
  * Resource without Auto Sync. Records of the other Resources are never affected.
- *
- * Public so that a Resource which passes its own ->before() / ->beforeStateUpdated() hook to a guarded action or
- * column (replacing the guard) can call refuseIfSynchronised() / refuseColumnIfSynchronised() from that hook.
  */
 final class Guards
 {
@@ -66,24 +70,91 @@ final class Guards
         ToggleColumn::class,
     ];
 
+    /**
+     * The refusals run in Livewire's `call` hook, before the component method that would write: Filament's
+     * single-callback hooks (before(), beforeStateUpdated()) are left to the application, which can replace
+     * them without disabling a refusal.
+     */
     public static function registerActionGuards(): void
     {
-        foreach (self::GUARDED_COLUMNS as $class) {
-            $class::configureUsing(static function (CheckboxColumn|SelectColumn|TextInputColumn|ToggleColumn $column): void {
-                // installed as the beforeStateUpdated() hook: it runs before the column saves the record
-                $column->beforeStateUpdated(static fn (Column $column) => self::refuseColumnIfSynchronised($column));
-            });
+        on('call', static function (mixed $component, string $method, mixed $params): void {
+            $params = is_array($params) ? array_values($params) : [];
+
+            match (true) {
+                $method === 'mountAction' && $component instanceof HasActions => self::refuseMountingAction($component, $params),
+                $method === 'callMountedAction' && $component instanceof HasActions => self::refuseMountedAction(self::lastAction(method_exists($component, 'getMountedAction') ? [$component->getMountedAction()] : [])),
+                $method === 'updateTableColumnState' && $component instanceof HasTable => self::refuseColumnUpdate($component, $params),
+                default => null,
+            };
+        });
+    }
+
+    /**
+     * An action without modal runs inside mountAction(): it is resolved here as Filament is about to mount it.
+     *
+     * @param  list<mixed>  $params
+     */
+    private static function refuseMountingAction(HasActions $component, array $params): void
+    {
+        $name = $params[0] ?? null;
+        if (! is_string($name)) {
+            return;
+        }
+
+        $mounted = is_array($component->mountedActions ?? null) ? $component->mountedActions : [];
+        $mounted[] = ['name' => $name, 'arguments' => is_array($params[1] ?? null) ? $params[1] : [], 'context' => is_array($params[2] ?? null) ? $params[2] : []];
+
+        try {
+            // the resolution Filament's mountAction() performs (protected in InteractsWithActions)
+            $actions = method_exists($component, 'resolveActions') ? (new ReflectionMethod($component, 'resolveActions'))->invoke($component, $mounted) : [];
+        } catch (ActionNotResolvableException) {
+            return; // Filament refuses it as well
+        }
+
+        self::refuseMountedAction(self::lastAction($actions));
+    }
+
+    private static function lastAction(mixed $actions): ?Action
+    {
+        $action = is_array($actions) ? Arr::last($actions) : null;
+
+        return $action instanceof Action ? $action : null;
+    }
+
+    private static function refuseMountedAction(?Action $action): void
+    {
+        if ($action === null || $action instanceof SyncedDeleteAction || $action instanceof SyncedDeleteBulkAction) {
+            return;
         }
 
         foreach (self::GUARDED_ACTIONS as $class) {
-            $class::configureUsing(static function (Action $action): void {
-                if ($action instanceof SyncedDeleteAction || $action instanceof SyncedDeleteBulkAction) {
-                    return;
-                }
+            if ($action instanceof $class) {
+                self::refuseIfSynchronised($action);
 
-                // installed as the before() hook: it runs after authorisation and before the action writes
-                $action->before(static fn (Action $action) => self::refuseIfSynchronised($action));
-            });
+                return;
+            }
+        }
+    }
+
+    /**
+     * @param  list<mixed>  $params
+     */
+    private static function refuseColumnUpdate(HasTable $component, array $params): void
+    {
+        [$name, $key] = $params + [null, null];
+        if (! is_string($name) || ! is_string($key)) {
+            return;
+        }
+
+        $column = $component->getTable()->getColumn($name);
+        $record = $component->getTableRecord($key);
+
+        foreach (self::GUARDED_COLUMNS as $class) {
+            if ($column instanceof $class && $record instanceof Model) {
+                self::refuseColumnIfSynchronised($column->record($record));
+
+                return;
+            }
         }
     }
 

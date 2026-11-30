@@ -40,10 +40,12 @@ interface Remote
 
     public function tagSha(string $tag): ?string;
 
-    public function releaseExists(string $tag): bool;
+    /** The names of the release's assets, or null when the release does not exist. */
+    public function releaseAssets(string $tag): ?array;
 
-    /** @param list<string> $assets */
-    public function createRelease(string $tag, string $notes, array $assets): void;
+    public function createRelease(string $tag, string $notes): void;
+
+    public function uploadAsset(string $tag, string $path): void;
 }
 
 final class Version
@@ -114,14 +116,24 @@ final class Publisher
 
         $tag = $this->allocate($sha, $bump);
 
-        if ($this->remote->releaseExists($tag)) {
-            $this->log[] = "release {$tag} already present: nothing to do";
-
-            return $tag;
+        $present = $this->remote->releaseAssets($tag);
+        $existed = $present !== null;
+        if ($present === null) {
+            $this->remote->createRelease($tag, $notes);
+            $this->log[] = "release {$tag} created";
+            $present = [];
         }
 
-        $this->remote->createRelease($tag, $notes, $assets);
-        $this->log[] = "release {$tag} created";
+        // a rerun completes a release whose asset upload failed; an existing asset is never replaced
+        $missing = array_values(array_filter($assets, fn (string $asset) => ! in_array(basename($asset), $present, true)));
+        foreach ($missing as $asset) {
+            $this->remote->uploadAsset($tag, $asset);
+            $this->log[] = 'asset '.basename($asset)." uploaded to {$tag}";
+        }
+
+        if ($existed && $missing === []) {
+            $this->log[] = "release {$tag} already present: nothing to do";
+        }
 
         return $tag;
     }
@@ -208,25 +220,38 @@ final class GitRemote implements Remote
         return $sha === null ? null : trim($sha);
     }
 
-    public function releaseExists(string $tag): bool
+    public function releaseAssets(string $tag): ?array
     {
-        return is_file("{$this->releases}/{$tag}.json");
+        $file = "{$this->releases}/{$tag}.json";
+
+        return is_file($file) ? array_keys(json_decode((string) file_get_contents($file), true)['assets']) : null;
     }
 
-    public function createRelease(string $tag, string $notes, array $assets): void
+    public function createRelease(string $tag, string $notes): void
     {
         if (getenv('RELEASE_TEST_FAIL_RELEASE') === '1') {
             throw new ReleaseError('Simulated failure while creating the release.');
         }
 
         @mkdir($this->releases, recursive: true);
-        $file = "{$this->releases}/{$tag}.json";
-        $handle = fopen($file, 'x'); // atomic: fails when the release exists
+        $handle = @fopen("{$this->releases}/{$tag}.json", 'x'); // atomic: fails when the release exists
         if ($handle === false) {
             return;
         }
-        fwrite($handle, (string) json_encode(['tag' => $tag, 'notes' => $notes, 'assets' => array_map(fn ($a) => ['name' => basename($a), 'content' => file_get_contents($a)], $assets)], JSON_PRETTY_PRINT));
+        fwrite($handle, (string) json_encode(['tag' => $tag, 'notes' => $notes, 'assets' => new \stdClass], JSON_PRETTY_PRINT));
         fclose($handle);
+    }
+
+    public function uploadAsset(string $tag, string $path): void
+    {
+        if (getenv('RELEASE_TEST_FAIL_ASSET') === '1') {
+            throw new ReleaseError('Simulated failure while uploading '.basename($path).'.');
+        }
+
+        $file = "{$this->releases}/{$tag}.json";
+        $release = json_decode((string) file_get_contents($file), true);
+        $release['assets'][basename($path)] = file_get_contents($path);
+        file_put_contents($file, json_encode($release, JSON_PRETTY_PRINT));
     }
 
     /**
@@ -289,27 +314,37 @@ final class GitHubRemote implements Remote
         return $ref['object']['sha'];
     }
 
-    public function releaseExists(string $tag): bool
+    /** @return array<string, mixed>|null */
+    private function release(string $tag): ?array
     {
-        [$status] = $this->request('GET', "/repos/{$this->repository}/releases/tags/{$tag}");
+        [$status, $release] = $this->request('GET', "/repos/{$this->repository}/releases/tags/{$tag}");
         $this->expect($status, [200, 404], "read release {$tag}");
 
-        return $status === 200;
+        return $status === 200 ? $release : null;
     }
 
-    public function createRelease(string $tag, string $notes, array $assets): void
+    public function releaseAssets(string $tag): ?array
     {
-        [$status, $release] = $this->request('POST', "/repos/{$this->repository}/releases", ['tag_name' => $tag, 'name' => $tag, 'body' => $notes]);
-        if ($status === 422 && $this->releaseExists($tag)) {
+        $release = $this->release($tag);
+
+        return $release === null ? null : array_column($release['assets'] ?? [], 'name');
+    }
+
+    public function createRelease(string $tag, string $notes): void
+    {
+        [$status] = $this->request('POST', "/repos/{$this->repository}/releases", ['tag_name' => $tag, 'name' => $tag, 'body' => $notes]);
+        if ($status === 422 && $this->release($tag) !== null) {
             return; // created by a concurrent rerun
         }
         $this->expect($status, [201], "create release {$tag}");
+    }
 
-        foreach ($assets as $asset) {
-            $url = preg_replace('/\{.*\}$/', '', $release['upload_url']).'?name='.rawurlencode(basename($asset));
-            [$status] = $this->request('POST', $url, file_get_contents($asset), 'application/json');
-            $this->expect($status, [201], 'upload '.basename($asset));
-        }
+    public function uploadAsset(string $tag, string $path): void
+    {
+        $release = $this->release($tag) ?? throw new ReleaseError("Release {$tag} disappeared before its assets were uploaded.");
+        $url = preg_replace('/\{.*\}$/', '', $release['upload_url']).'?name='.rawurlencode(basename($path));
+        [$status] = $this->request('POST', $url, file_get_contents($path), 'application/json');
+        $this->expect($status, [201], 'upload '.basename($path));
     }
 
     /**

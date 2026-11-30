@@ -23,6 +23,11 @@ on:
 permissions:
   contents: read
 
+# bash with -e -o pipefail: a failing command piped into tee fails the step
+defaults:
+  run:
+    shell: bash
+
 jobs:
   blog:
     name: Blog · ${{ inputs.profile }}

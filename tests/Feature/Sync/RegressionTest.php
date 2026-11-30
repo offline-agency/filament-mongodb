@@ -1,6 +1,8 @@
 <?php
 
 use Filament\Actions\Action;
+use Filament\Facades\Filament;
+use Filament\Panel;
 use Filament\Tables\Columns\TextInputColumn;
 use OfflineAgency\FilamentMongoDB\AutoSync\Guards;
 use OfflineAgency\FilamentMongoDB\AutoSync\MongoAutoSyncDriver;
@@ -10,6 +12,7 @@ use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Category;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\CreateArticle;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\CategoryResource;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\NativeArticleResource;
 
 use function Pest\Livewire\livewire;
 
@@ -65,6 +68,19 @@ it('lets an action without a record or model through the guard', function () {
 it('resolves the Resource of a model from the current panel outside a Resource page', function () {
     expect(MongoAutoSyncDriver::resourceFor(null, Article::class))->toBe(ArticleResource::class)
         ->and(MongoAutoSyncDriver::resourceFor(null, new Category))->toBe(CategoryResource::class);
+});
+
+it('treats a model as synchronised outside a Resource page when any of its Resources in the panel opts in', function () {
+    // a native Resource registered first must not hide the synchronised one (relation managers, widgets)
+    Filament::setCurrentPanel(Panel::make()->id('native-first')->resources([NativeArticleResource::class, ArticleResource::class]));
+
+    expect(Filament::getCurrentPanel()->getModelResource(Article::class))->toBe(NativeArticleResource::class)
+        ->and(MongoAutoSyncDriver::resourceFor(null, Article::class))->toBe(ArticleResource::class)
+        ->and(MongoAutoSyncDriver::resourceFor(null, Category::class))->toBeNull();
+
+    Filament::setCurrentPanel(Panel::make()->id('native-only')->resources([NativeArticleResource::class]));
+
+    expect(MongoAutoSyncDriver::resourceFor(null, Article::class))->toBe(NativeArticleResource::class);
 });
 
 it('lets a column without a record through the guard', function () {

@@ -13,6 +13,7 @@ use OfflineAgency\FilamentMongoDB\Contracts\SyncsWithMongoAutoSync;
 use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
 use OfflineAgency\FilamentMongoDB\FilamentMongoDBPlugin;
 use OfflineAgency\MongoAutoSync\Http\Models\MDModel;
+use Throwable;
 
 /**
  * The write boundary of a synchronised Resource: Filament has validated, authorised and transformed the data;
@@ -79,8 +80,9 @@ final class MongoAutoSyncDriver
 
     /**
      * The Resource that owns a record shown by a Livewire component: the component's own Resource when it is a
-     * Resource page of that model, otherwise the Resource registered for the model in the current panel (tables
-     * of relation managers and widgets).
+     * Resource page of that model. Elsewhere (tables of relation managers, widgets) a synchronised Resource of the
+     * model in the current panel wins over a native one registered before it, so that no write on that model
+     * escapes Auto Sync; otherwise the panel's Resource for the model.
      *
      * @param  class-string<Model>|Model  $model
      * @return class-string<resource>|null
@@ -91,9 +93,25 @@ final class MongoAutoSyncDriver
 
         $resource = $livewire instanceof ResourcePage && $livewire::getResource()::getModel() === $model
             ? $livewire::getResource()
-            : Filament::getCurrentPanel()?->getModelResource($model);
+            : self::panelResourceFor($model);
 
         return is_string($resource) && is_a($resource, Resource::class, true) ? $resource : null;
+    }
+
+    /**
+     * @param  class-string<Model>  $model
+     */
+    private static function panelResourceFor(string $model): ?string
+    {
+        $panel = Filament::getCurrentPanel();
+
+        foreach ($panel?->getResources() ?? [] as $resource) {
+            if (self::isSynchronised($resource) && $resource::getModel() === $model) {
+                return $resource;
+            }
+        }
+
+        return $panel?->getModelResource($model);
     }
 
     /**
@@ -129,11 +147,39 @@ final class MongoAutoSyncDriver
         return $record->updateWithSync(new Request, RelationshipPayload::build($record, $data, creating: false), ['request_type' => 'partial']);
     }
 
+    /**
+     * destroyWithSync() removes the target copies before delete(), and ignores a deletion that a `deleting`
+     * listener vetoed or that failed. The bridge then writes the copies back from the stored record, which still
+     * lists its targets, and reports the outcome to Filament: false for a veto, the exception for a failure.
+     */
     public function delete(MDModel $record): bool
     {
-        self::writable($record)->destroyWithSync();
+        $record = self::writable($record);
+
+        try {
+            $record->destroyWithSync();
+        } catch (Throwable $exception) {
+            self::restoreCopies($record);
+
+            throw $exception;
+        }
+
+        if ($record->newQueryWithoutScopes()->whereKey($record->getKey())->exists()) {
+            self::restoreCopies($record);
+
+            return false;
+        }
 
         return true;
+    }
+
+    private static function restoreCopies(MDModel $record): void
+    {
+        /** @var MDModel|null $stored */
+        $stored = $record->newQueryWithoutScopes()->find($record->getKey());
+
+        // partial update without data: every relationship is kept and its target copies are written again
+        $stored?->updateWithSync(new Request, [], ['request_type' => 'partial']);
     }
 
     /**

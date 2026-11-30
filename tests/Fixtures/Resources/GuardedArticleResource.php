@@ -49,6 +49,8 @@ class GuardedArticleResource extends Resource implements SyncsWithMongoAutoSync
             ->columns([
                 TextColumn::make('title')->searchable()->sortable(),
                 TextInputColumn::make('status')->sortable(), // inline edit: saves the record directly
+                // a hook of its own replaces the one Filament holds: the refusal must not depend on it
+                TextInputColumn::make('body')->beforeStateUpdated(fn () => null),
                 TextColumn::make('views')->sortable(),
                 TextColumn::make('published_at')->dateTime()->sortable(),
             ])
@@ -59,7 +61,11 @@ class GuardedArticleResource extends Resource implements SyncsWithMongoAutoSync
             ->searchUsing(MongoSearch::using())
             ->defaultPaginationPageOption(5)
             ->paginated([5, 10, 25])
-            ->recordActions([ViewAction::make(), EditAction::make(), DeleteAction::make(), ReplicateAction::make()])
+            ->recordActions([
+                ViewAction::make(), EditAction::make(), DeleteAction::make(), ReplicateAction::make(),
+                DeleteAction::make('deleteHooked')->before(fn () => null),
+                DeleteAction::make('deleteNow')->requiresConfirmation(false)->before(fn () => null), // runs from mountAction
+            ])
             ->toolbarActions([BulkActionGroup::make([DeleteBulkAction::make()])]);
     }
 

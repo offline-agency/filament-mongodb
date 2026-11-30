@@ -2,6 +2,7 @@
 
 namespace OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources;
 
+use Closure;
 use Filament\Actions\BulkActionGroup;
 use Filament\Actions\EditAction;
 use Filament\Forms\Components\DateTimePicker;
@@ -10,6 +11,7 @@ use Filament\Resources\Resource;
 use Filament\Schemas\Schema;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Table;
+use Illuminate\Database\Eloquent\Builder;
 use OfflineAgency\FilamentMongoDB\Actions\SyncedDeleteAction;
 use OfflineAgency\FilamentMongoDB\Actions\SyncedDeleteBulkAction;
 use OfflineAgency\FilamentMongoDB\Contracts\SyncsWithMongoAutoSync;
@@ -18,6 +20,16 @@ use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Category;
 class CategoryResource extends Resource implements SyncsWithMongoAutoSync
 {
     protected static ?string $model = Category::class;
+
+    /** A test hook standing for the scoping an application puts in getEloquentQuery() (ownership, permissions). */
+    public static ?Closure $scope = null;
+
+    public static function getEloquentQuery(): Builder
+    {
+        $query = parent::getEloquentQuery();
+
+        return self::$scope === null ? $query : (self::$scope)($query);
+    }
 
     protected static ?string $slug = 'categories';
 

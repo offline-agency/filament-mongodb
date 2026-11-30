@@ -16,6 +16,7 @@ use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\ListArticles;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\RenameArticle;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\RelationManagers\CommentsRelationManager;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\CategoryResource;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\CategoryResource\Pages\EditCategory;
 
 use function Pest\Livewire\livewire;
@@ -215,6 +216,28 @@ it('rejects a selected category that does not exist, before writing (native Sele
     expect(Article::query()->count())->toBe(0)->and(copiesOn($this->news))->toBe([]);
 });
 
+it('resolves the selected targets through the target Resource query, refusing one it does not grant', function () {
+    // the form's options list every category; the category Resource only grants News
+    CategoryResource::$scope = fn ($query) => $query->where('slug', 'news');
+
+    try {
+        livewire(CreateArticle::class)
+            ->fillForm(['title' => 'Scoped', 'status' => 'draft', 'categories' => [(string) $this->news->getKey(), (string) $this->tech->getKey()]])
+            ->call('create')
+            ->assertHasErrors(['data.categories'])
+            ->assertNotNotified();
+
+        expect(Article::query()->count())->toBe(0)
+            ->and(copiesOn($this->news))->toBe([])
+            ->and(copiesOn($this->tech))->toBe([]);
+
+        createArticle('Granted', [$this->news]);
+        expect(copiesOn($this->news))->toHaveCount(1);
+    } finally {
+        CategoryResource::$scope = null;
+    }
+});
+
 it('sends no success notification when the write fails', function () {
     Article::saving(fn (Article $article) => $article->title === 'Fails' ? throw new RuntimeException('write failed') : null);
 
@@ -248,7 +271,33 @@ it('reports a failed bulk deletion instead of a success', function () {
         ->callAction(TestAction::make('delete')->table()->bulk())
         ->assertNotified(__('filament-actions::delete.multiple.notifications.deleted_partial.title', ['count' => 1, 'total' => 2]));
 
-    expect(Article::query()->pluck('title')->all())->toBe(['Bad']);
+    expect(Article::query()->pluck('title')->all())->toBe(['Bad'])
+        ->and(array_keys(copiesOn($this->tech)))->toBe([(string) $bad->getKey()])
+        ->and(copiesOn($this->tech)[(string) $bad->getKey()]['title'])->toBe('Bad');
+});
+
+it('keeps the record and its inverse copies when the model vetoes the deletion, and reports a failure', function () {
+    $article = createArticle('Vetoed', [$this->news, $this->tech]);
+    $id = (string) $article->getKey();
+    Article::deleting(fn () => false);
+
+    livewire(EditArticle::class, ['record' => $id])
+        ->callAction('delete')
+        ->assertNotNotified(__('filament-actions::delete.single.notifications.deleted.title'));
+
+    expect(rawDocument('articles', $id))->not->toBeNull()
+        ->and(array_keys(copiesOn($this->news)))->toBe([$id])
+        ->and(array_keys(copiesOn($this->tech)))->toBe([$id])
+        ->and(copiesOn($this->news)[$id]['title'])->toBe('Vetoed');
+
+    livewire(ListArticles::class)
+        ->selectTableRecords([$id])
+        ->callAction(TestAction::make('delete')->table()->bulk())
+        ->assertNotified(__('filament-actions::delete.multiple.notifications.deleted_none.title', ['count' => 1, 'total' => 1]));
+
+    expect(rawDocument('articles', $id))->not->toBeNull()
+        ->and(array_keys(copiesOn($this->news)))->toBe([$id])
+        ->and(array_keys(copiesOn($this->tech)))->toBe([$id]);
 });
 
 it('refuses a bulk deletion that would not fetch the records', function () {

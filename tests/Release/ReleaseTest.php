@@ -180,6 +180,29 @@ describe('idempotency', function () {
     });
 });
 
+describe('assets', function () {
+    it('uploads the manifest on a rerun when the first run created the release but failed the upload', function () {
+        $repo = tempRepository();
+        $sha = $repo['commits'][0];
+        $asset = tempnam(sys_get_temp_dir(), 'manifest');
+        file_put_contents($asset, '{"auto_sync_ref": "dev-develop#abc"}');
+        $run = fn (array $env = []) => runRelease(['publish', '--sha', $sha, '--bump', 'patch', '--notes', notesFile(), '--asset', $asset], ['RELEASE_GIT_REMOTE' => $repo['remote']] + $env);
+
+        [$code, , $err] = $run(['RELEASE_TEST_FAIL_ASSET' => '1']);
+        expect($code)->toBe(1)->and($err)->toContain('Simulated failure while uploading');
+        $release = json_decode(file_get_contents($repo['remote'].'.releases/v0.1.0.json'), true);
+        expect($release['assets'])->toBe([]);
+
+        [$code, , $err] = $run();
+        expect($code)->toBe(0)->and($err)->toContain('uploaded to v0.1.0');
+        $release = json_decode(file_get_contents($repo['remote'].'.releases/v0.1.0.json'), true);
+        expect($release['assets'])->toBe([basename($asset) => '{"auto_sync_ref": "dev-develop#abc"}']);
+
+        [, , $err] = $run();
+        expect($err)->toContain('already present: nothing to do');
+    });
+});
+
 describe('concurrency', function () {
     it('gives two close merges two versions when the other run takes the tag first', function () {
         $repo = tempRepository();
@@ -266,14 +289,14 @@ describe('notes and manifest', function () {
  *
  * @return array{0: resource, 1: string, 2: array<string, string>}
  */
-function fakeGitHub(string $race = ''): array
+function fakeGitHub(string $race = '', array $env = []): array
 {
     $state = tempnam(sys_get_temp_dir(), 'github');
     unlink($state);
     $socket = stream_socket_server('tcp://127.0.0.1:0');
     $port = (int) substr((string) stream_socket_get_name($socket, false), strlen('127.0.0.1:'));
     fclose($socket);
-    $server = proc_open([PHP_BINARY, '-S', "127.0.0.1:{$port}", __DIR__.'/fake-github.php'], [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, null, ['FAKE_GITHUB_STATE' => $state, 'FAKE_GITHUB_RACE' => $race] + getenv());
+    $server = proc_open([PHP_BINARY, '-S', "127.0.0.1:{$port}", __DIR__.'/fake-github.php'], [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, null, ['FAKE_GITHUB_STATE' => $state, 'FAKE_GITHUB_RACE' => $race] + $env + getenv());
 
     set_error_handler(fn () => true); // connection refused while the server starts
     try {
@@ -324,6 +347,28 @@ describe('GitHub API adapter', function () {
         [$code, , $err] = runRelease(['publish', '--sha', str_repeat('c', 40), '--notes', notesFile()], ['GITHUB_TOKEN' => '', 'RELEASE_GIT_REMOTE' => '']);
 
         expect($code)->toBe(1)->and($err)->toContain('is not set');
+    });
+});
+
+describe('GitHub API adapter after a failed upload', function () {
+    beforeEach(function () {
+        [$this->server, $this->state, $this->env] = fakeGitHub(env: ['FAKE_GITHUB_FAIL_UPLOAD' => '1']);
+    });
+
+    afterEach(fn () => proc_terminate($this->server));
+
+    it('completes the release on the rerun', function () {
+        $asset = tempnam(sys_get_temp_dir(), 'asset');
+        file_put_contents($asset, '{}');
+        $run = fn () => runRelease(['publish', '--sha', str_repeat('c', 40), '--bump', 'patch', '--notes', notesFile(), '--asset', $asset], $this->env);
+
+        [$code, , $err] = $run();
+        expect($code)->toBe(1)->and($err)->toContain('HTTP 502');
+
+        [$code] = $run();
+        $state = json_decode(file_get_contents($this->state), true);
+        expect($code)->toBe(0)->and(array_keys($state['releases']))->toBe(['v0.1.0'])
+            ->and($state['assets']['v0.1.0'])->toBe([basename($asset) => '{}']);
     });
 });
 

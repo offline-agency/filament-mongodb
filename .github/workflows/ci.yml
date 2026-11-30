@@ -18,6 +18,11 @@ permissions:
 env:
   REF: ${{ inputs.ref || github.sha }}
 
+# bash with -e -o pipefail: a failing command piped into tee fails the step
+defaults:
+  run:
+    shell: bash
+
 jobs:
   quality:
     name: Composer, Pint, Larastan

@@ -137,7 +137,21 @@ it('refuses the native write actions on a synchronised Resource before they writ
     'modal EditAction (simple resource)' => [fn (Article $article) => livewire(ManageGuardedSimpleArticles::class)->callAction(TestAction::make('edit')->table($article), ['title' => 'Changed', 'status' => 'draft'])],
     'modal CreateAction (simple resource)' => [fn (Article $article) => livewire(ManageGuardedSimpleArticles::class)->callAction('create', ['title' => 'New', 'status' => 'draft'])],
     'header DeleteAction' => [fn (Article $article) => livewire(EditGuardedArticle::class, ['record' => (string) $article->getKey()])->callAction('delete')],
+    'DeleteAction with its own before() hook' => [fn (Article $article) => livewire(ListGuardedArticles::class)->callAction(TestAction::make('deleteHooked')->table($article))],
+    'DeleteAction without modal and with its own before() hook' => [fn (Article $article) => livewire(ListGuardedArticles::class)->callAction(TestAction::make('deleteNow')->table($article))],
+    'callMountedAction of a forged mounted action' => [fn (Article $article) => livewire(ListGuardedArticles::class)
+        ->set('mountedActions', [['name' => 'deleteHooked', 'arguments' => [], 'context' => ['table' => true, 'recordKey' => (string) $article->getKey()]]])
+        ->call('callMountedAction')],
 ]);
+
+it('refuses an inline column edit with its own beforeStateUpdated() hook', function () {
+    $article = Article::query()->create(['title' => 'Hooked', 'status' => 'draft', 'body' => 'Before']);
+
+    expect(fn () => livewire(ListGuardedArticles::class)->call('updateTableColumnState', 'body', (string) $article->getKey(), 'After'))
+        ->toThrow(AutoSyncConfigurationException::class, 'TextInputColumn');
+
+    expect(rawDocument('articles', $article->getKey())['body'])->toBe('Before');
+});
 
 it('refuses a synchronised Resource whose create or edit page does not use the trait', function (string $url, string $trait) {
     $this->withoutExceptionHandling();
@@ -196,4 +210,17 @@ it('leaves inline column edits of native records to Filament', function () {
     livewire(ListPosts::class)->call('updateTableColumnState', 'status', (string) $post->getKey(), 'published');
 
     expect(rawDocument('posts', $post->getKey())['status'])->toBe('published');
+});
+
+it('leaves malformed or unresolvable calls to Filament', function () {
+    $article = Article::query()->create(['title' => 'Untouched', 'status' => 'draft']);
+
+    // no name: Filament cannot resolve the action and mounts nothing
+    livewire(ListGuardedArticles::class)->call('mountAction', '')->assertSet('mountedActions', []);
+    // a name that is not a string never reaches the guard; Filament's own signature rejects it
+    expect(fn () => livewire(ListGuardedArticles::class)->call('mountAction', ['delete']))->toThrow(TypeError::class);
+    // a record key that is not a string: Filament coerces it and finds no record
+    livewire(ListGuardedArticles::class)->call('updateTableColumnState', 'status', 404, 'published');
+
+    expect(rawDocument('articles', $article->getKey()))->toMatchArray(['title' => 'Untouched', 'status' => 'draft']);
 });

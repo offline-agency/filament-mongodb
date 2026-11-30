@@ -45,7 +45,11 @@ if ($method === 'GET' && preg_match('#^/repos/acme/pkg/git/ref/tags/(.+)$#', $pa
     return isset($state['refs'][$m[1]]) ? $respond(200, ['object' => ['sha' => $state['refs'][$m[1]]]]) : $respond(404, ['message' => 'Not Found']);
 }
 if ($method === 'GET' && preg_match('#^/repos/acme/pkg/releases/tags/(.+)$#', $path, $m)) {
-    return isset($state['releases'][$m[1]]) ? $respond(200, $state['releases'][$m[1]]) : $respond(404, ['message' => 'Not Found']);
+    if (! isset($state['releases'][$m[1]])) {
+        return $respond(404, ['message' => 'Not Found']);
+    }
+
+    return $respond(200, $state['releases'][$m[1]] + ['assets' => array_map(fn ($name) => ['name' => $name], array_keys($state['assets'][$m[1]] ?? []))]);
 }
 if ($method === 'POST' && $path === '/repos/acme/pkg/releases') {
     if (isset($state['releases'][$body['tag_name']])) {
@@ -57,6 +61,11 @@ if ($method === 'POST' && $path === '/repos/acme/pkg/releases') {
     return $respond(201, $state['releases'][$body['tag_name']]);
 }
 if ($method === 'POST' && preg_match('#^/uploads/(.+)/assets$#', $path, $m)) {
+    if (getenv('FAKE_GITHUB_FAIL_UPLOAD') && ! isset($state['upload_failed'])) {
+        $state['upload_failed'] = true;
+
+        return $respond(502, ['message' => 'Bad Gateway']);
+    }
     $state['assets'][$m[1]][$_GET['name']] = file_get_contents('php://input');
 
     return $respond(201, ['name' => $_GET['name']]);

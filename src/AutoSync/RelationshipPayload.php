@@ -3,6 +3,9 @@
 namespace OfflineAgency\FilamentMongoDB\AutoSync;
 
 use DateTimeInterface;
+use Filament\Facades\Filament;
+use Filament\Resources\Resource;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Validation\ValidationException;
 use MongoDB\BSON\ObjectId;
@@ -129,8 +132,9 @@ final class RelationshipPayload
         /** @var class-string<MDModel> $miniClass */
         $miniClass = $relation['model'];
 
-        // one read for all the targets; the query keeps the global scopes (tenancy included)
-        $targets = $targetClass::query()->whereKey($ids)->get()->keyBy(static fn (Model $target): string => self::key($target));
+        // one read for all the targets, through the query that the target's Resource grants in this panel (its
+        // tenant scope and its own getEloquentQuery() restrictions); without one, the model's global scopes
+        $targets = self::targetQuery($targetClass)->whereKey($ids)->get()->keyBy(static fn (Model $target): string => self::key($target));
 
         if (count($targets) !== count($ids)) {
             throw ValidationException::withMessages([$errorKey => __('validation.exists', ['attribute' => $errorKey])]);
@@ -149,6 +153,17 @@ final class RelationshipPayload
 
             return $document;
         }, $ids);
+    }
+
+    /**
+     * @param  class-string<MDModel>  $targetClass
+     * @return Builder<covariant Model>
+     */
+    private static function targetQuery(string $targetClass): Builder
+    {
+        $resource = Filament::getCurrentPanel()?->getModelResource($targetClass);
+
+        return is_string($resource) && is_a($resource, Resource::class, true) ? $resource::getEloquentQuery() : $targetClass::query();
     }
 
     private static function key(Model $model): string

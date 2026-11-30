@@ -24,7 +24,8 @@
         "orchestra/testbench": "^9.0|^10.0|^11.0",
         "pestphp/pest": "^3.7|^4.0",
         "pestphp/pest-plugin-laravel": "^3.0|^4.0",
-        "pestphp/pest-plugin-livewire": "^3.0|^4.0"
+        "pestphp/pest-plugin-livewire": "^3.0|^4.0",
+        "symfony/yaml": "^8.2"
     },
     "suggest": {
         "offline-agency/laravel-mongo-auto-sync": "Required (dev-develop) for Resources that opt into synchronised writes (SyncsWithMongoAutoSync)."

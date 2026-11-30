@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# bash with -e -o pipefail: a failing command piped into tee fails the step
+defaults:
+  run:
+    shell: bash
+
 jobs:
   develop:
     name: Auto Sync develop
