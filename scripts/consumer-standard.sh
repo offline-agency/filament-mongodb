@@ -15,5 +15,5 @@ if composer show offline-agency/laravel-mongo-auto-sync >/dev/null 2>&1; then
     echo "Auto Sync is in the resolved graph of the standard consumer" >&2
     exit 1
 fi
-composer show --format=json | php -r '$p = array_column(json_decode(stream_get_contents(STDIN), true)["installed"], "version", "name"); foreach (["offline-agency/filament-mongodb", "filament/filament", "mongodb/laravel-mongodb", "laravel/framework", "livewire/livewire"] as $n) echo "$n {$p[$n]}\n";'
+php "$root/scripts/resolved-versions.php" offline-agency/filament-mongodb filament/filament mongodb/laravel-mongodb laravel/framework livewire/livewire
 vendor/bin/pest

@@ -74,7 +74,7 @@ jobs:
       - name: Resolve Laravel ${{ matrix.laravel }}
         run: composer update --no-interaction --no-progress --prefer-dist -W "laravel/framework:^${{ matrix.laravel }}.0" "orchestra/testbench:${{ matrix.testbench }}"
       - name: Resolved versions
-        run: composer show laravel/framework filament/filament livewire/livewire mongodb/laravel-mongodb offline-agency/laravel-mongo-auto-sync | grep -E '^(name|versions|source)'
+        run: php scripts/resolved-versions.php laravel/framework filament/filament livewire/livewire mongodb/laravel-mongodb offline-agency/laravel-mongo-auto-sync orchestra/testbench | tee -a "$GITHUB_STEP_SUMMARY"
       - run: vendor/bin/pest
         env:
           MONGODB_URI: mongodb://127.0.0.1:27017
