@@ -3,8 +3,6 @@
 namespace OfflineAgency\FilamentMongoDB\AutoSync;
 
 use DateTimeInterface;
-use Filament\Facades\Filament;
-use Filament\Resources\Resource;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Validation\ValidationException;
@@ -161,9 +159,10 @@ final class RelationshipPayload
      */
     private static function targetQuery(string $targetClass): Builder
     {
-        $resource = Filament::getCurrentPanel()?->getModelResource($targetClass);
+        // the same choice as for the written record: a synchronised Resource of the target wins over a native one
+        $resource = MongoAutoSyncDriver::resourceFor(null, $targetClass);
 
-        return is_string($resource) && is_a($resource, Resource::class, true) ? $resource::getEloquentQuery() : $targetClass::query();
+        return $resource === null ? $targetClass::query() : $resource::getEloquentQuery();
     }
 
     private static function key(Model $model): string

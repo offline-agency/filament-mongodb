@@ -202,12 +202,17 @@ The traits override only `handleRecordCreation()` and `handleRecordUpdate()`. Th
 - **Omitted key.** A field or relationship absent from the form state (another page, a hidden or non-dehydrated field) is kept as stored. Its target copies are still refreshed.
 - **Unchanged.** Sending the same ids keeps the links.
 - **Explicit clear.** `[]`, `null` or `''` clears the relationship and removes the copies.
-- **Relationship values.** The form holds ids. The bridge reads the selected targets in one query and builds the mini documents Auto Sync expects. The query is the target Resource's `getEloquentQuery()` in the current panel (its tenant scope and your own restrictions), or the target model's query with its global scopes when the panel has no Resource for it. An id outside that query is a validation error on the field, even if the form's options listed it.
+- **Relationship values.** The form holds ids. The bridge reads the selected targets in one query and builds the mini documents Auto Sync expects. The query is the target Resource's `getEloquentQuery()` in the current panel (its tenant scope and your own restrictions), or the target model's query with its global scopes when the panel has no Resource for it. The target Resource is chosen with the same rule as above: a synchronised one wins over a native one. An id outside that query is a validation error on the field, even if the form's options listed it.
 - **No double save.**
   - A form component with `->relationship()` on an Auto Sync relationship is refused before writing, because Filament would save it a second time outside Auto Sync.
   - A field that is neither in `$items` nor in `$mongoRelation` is refused, because Auto Sync would drop it silently.
 - **Errors.** A failed write propagates. Filament shows no success notification.
-- **Vetoed or failed delete.** At the tested commit `destroyWithSync()` removes the target copies before `delete()` and ignores its result. When a `deleting` listener vetoes the deletion, or it throws, the bridge writes the copies back from the stored record. Filament then reports a failure (or the exception).
+- **Vetoed or failed delete.** At the tested commit `destroyWithSync()` removes the target copies and the referenced children before `delete()`, and ignores its result. The bridge therefore deletes in this order:
+  1. It validates the `onParentDelete` policies, as `destroyWithSync()` does.
+  2. It runs the record's own `delete()`. This fires the same events and Auto Sync observer jobs.
+  3. Only if that succeeds, it calls `destroyWithSync()`, which removes the copies and the children. Its own `delete()` then finds the record gone.
+
+  A vetoing or throwing `deleting` listener leaves the record, its copies and its children untouched. Filament reports a failure, or shows the exception.
 - **Tenancy.**
   - With a `BelongsTo` ownership, Filament's own `creating` observer keeps it and the tenant scope applies to the edit and delete lookups.
   - Any other ownership (for example `BelongsToMany`) is refused before the first write.
@@ -227,7 +232,12 @@ The traits override only `handleRecordCreation()` and `handleRecordUpdate()`. Th
 | Relation managers of a synchronised Resource | their own record writes are not synchronised; their actions on a synchronised model are refused |
 | Custom actions that call `save()` / `delete()` yourself | not intercepted: call Auto Sync yourself |
 
-The refusals run in Livewire's `call` hook, before `mountAction()`, `callMountedAction()` or `updateTableColumnState()` executes. Filament's `before()` and `beforeStateUpdated()` hooks stay yours: replacing them does not disable a refusal, and an action without modal is refused as well.
+How the refusals are installed:
+
+- **Actions.** Each guarded action's own action function is wrapped once the action is fully set up. Every way Filament runs an action ends there: modal or not, the exposed helpers such as `mountTableAction()`, nested actions and relation managers. The refusal runs after authorisation and before the write.
+- **Columns.** Inline column edits are refused in Livewire's `call` hook before `updateTableColumnState()`.
+- **Your own hooks.** Filament's `before()` and `beforeStateUpdated()` hooks stay yours: replacing them does not disable a refusal.
+- **Your own write.** An action whose action function or `using()` you replace writes your own way. Call Auto Sync there yourself.
 
 Outside a Resource page (relation managers, widgets), a model is treated as synchronised when any Resource of the current panel for that model implements the contract, even if a native Resource for the same model is registered first.
 

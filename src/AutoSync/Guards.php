@@ -3,12 +3,10 @@
 namespace OfflineAgency\FilamentMongoDB\AutoSync;
 
 use Filament\Actions\Action;
-use Filament\Actions\Contracts\HasActions;
 use Filament\Actions\CreateAction;
 use Filament\Actions\DeleteAction;
 use Filament\Actions\DeleteBulkAction;
 use Filament\Actions\EditAction;
-use Filament\Actions\Exceptions\ActionNotResolvableException;
 use Filament\Actions\ForceDeleteAction;
 use Filament\Actions\ForceDeleteBulkAction;
 use Filament\Actions\ReplicateAction;
@@ -18,6 +16,7 @@ use Filament\Panel;
 use Filament\Resources\Pages\CreateRecord;
 use Filament\Resources\Pages\EditRecord;
 use Filament\Resources\Resource;
+use Filament\Schemas\Schema;
 use Filament\Tables\Columns\CheckboxColumn;
 use Filament\Tables\Columns\Column;
 use Filament\Tables\Columns\SelectColumn;
@@ -25,13 +24,11 @@ use Filament\Tables\Columns\TextInputColumn;
 use Filament\Tables\Columns\ToggleColumn;
 use Filament\Tables\Contracts\HasTable;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Support\Arr;
 use OfflineAgency\FilamentMongoDB\Actions\SyncedDeleteAction;
 use OfflineAgency\FilamentMongoDB\Actions\SyncedDeleteBulkAction;
 use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
 use OfflineAgency\FilamentMongoDB\Resources\Pages\Concerns\CreatesWithMongoAutoSync;
 use OfflineAgency\FilamentMongoDB\Resources\Pages\Concerns\EditsWithMongoAutoSync;
-use ReflectionMethod;
 
 use function Livewire\on;
 
@@ -71,69 +68,38 @@ final class Guards
     ];
 
     /**
-     * The refusals run in Livewire's `call` hook, before the component method that would write: Filament's
-     * single-callback hooks (before(), beforeStateUpdated()) are left to the application, which can replace
-     * them without disabling a refusal.
+     * Actions: every way Filament runs an action (modal or not, exposed helpers such as mountTableAction(),
+     * nested and relation manager actions) ends in Action::call(), which evaluates the action function. The
+     * refusal wraps the native function once the action is fully set up (an "important" configuration runs after
+     * every setUp() and configureUsing()), so Filament's single-callback hooks such as before() stay the
+     * application's. An application that replaces the action function itself writes its own way.
+     *
+     * Inline-editable columns: updateTableColumnState() is the only Livewire entry point that saves them; the
+     * refusal runs in Livewire's `call` hook before it, leaving beforeStateUpdated() to the application.
      */
     public static function registerActionGuards(): void
     {
-        on('call', static function (mixed $component, string $method, mixed $params): void {
-            $params = is_array($params) ? array_values($params) : [];
-
-            match (true) {
-                $method === 'mountAction' && $component instanceof HasActions => self::refuseMountingAction($component, $params),
-                $method === 'callMountedAction' && $component instanceof HasActions => self::refuseMountedAction(self::lastAction(method_exists($component, 'getMountedAction') ? [$component->getMountedAction()] : [])),
-                $method === 'updateTableColumnState' && $component instanceof HasTable => self::refuseColumnUpdate($component, $params),
-                default => null,
-            };
-        });
-    }
-
-    /**
-     * An action without modal runs inside mountAction(): it is resolved here as Filament is about to mount it.
-     *
-     * @param  list<mixed>  $params
-     */
-    private static function refuseMountingAction(HasActions $component, array $params): void
-    {
-        $name = $params[0] ?? null;
-        if (! is_string($name)) {
-            return;
-        }
-
-        $mounted = is_array($component->mountedActions ?? null) ? $component->mountedActions : [];
-        $mounted[] = ['name' => $name, 'arguments' => is_array($params[1] ?? null) ? $params[1] : [], 'context' => is_array($params[2] ?? null) ? $params[2] : []];
-
-        try {
-            // the resolution Filament's mountAction() performs (protected in InteractsWithActions)
-            $actions = method_exists($component, 'resolveActions') ? (new ReflectionMethod($component, 'resolveActions'))->invoke($component, $mounted) : [];
-        } catch (ActionNotResolvableException) {
-            return; // Filament refuses it as well
-        }
-
-        self::refuseMountedAction(self::lastAction($actions));
-    }
-
-    private static function lastAction(mixed $actions): ?Action
-    {
-        $action = is_array($actions) ? Arr::last($actions) : null;
-
-        return $action instanceof Action ? $action : null;
-    }
-
-    private static function refuseMountedAction(?Action $action): void
-    {
-        if ($action === null || $action instanceof SyncedDeleteAction || $action instanceof SyncedDeleteBulkAction) {
-            return;
-        }
-
         foreach (self::GUARDED_ACTIONS as $class) {
-            if ($action instanceof $class) {
-                self::refuseIfSynchronised($action);
+            $class::configureUsing(static function (Action $action): void {
+                $native = $action->getActionFunction();
 
-                return;
-            }
+                if ($native === null || $action instanceof SyncedDeleteAction || $action instanceof SyncedDeleteBulkAction) {
+                    return;
+                }
+
+                $action->action(static function (Action $action, ?Schema $schema = null) use ($native): mixed {
+                    self::refuseIfSynchronised($action);
+
+                    return $action->evaluate($native, $schema === null ? [] : ['form' => $schema, 'schema' => $schema]);
+                });
+            }, isImportant: true);
         }
+
+        on('call', static function (mixed $component, string $method, mixed $params): void {
+            if ($method === 'updateTableColumnState' && $component instanceof HasTable) {
+                self::refuseColumnUpdate($component, is_array($params) ? array_values($params) : []);
+            }
+        });
     }
 
     /**

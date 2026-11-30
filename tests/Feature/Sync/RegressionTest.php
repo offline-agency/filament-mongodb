@@ -4,8 +4,10 @@ use Filament\Actions\Action;
 use Filament\Facades\Filament;
 use Filament\Panel;
 use Filament\Tables\Columns\TextInputColumn;
+use Illuminate\Validation\ValidationException;
 use OfflineAgency\FilamentMongoDB\AutoSync\Guards;
 use OfflineAgency\FilamentMongoDB\AutoSync\MongoAutoSyncDriver;
+use OfflineAgency\FilamentMongoDB\AutoSync\RelationshipPayload;
 use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Article;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Category;
@@ -13,6 +15,8 @@ use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\CreateArticle;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\CategoryResource;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\NativeArticleResource;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\NativeCategoryResource;
+use OfflineAgency\MongoAutoSync\Exceptions\InvalidConfigurationException;
 
 use function Pest\Livewire\livewire;
 
@@ -54,6 +58,19 @@ it('deletes and updates the stored record even when Filament eager loaded an emb
         ->and(array_column(rawDocument('categories', $this->news->getKey())['articles'], 'title'))->toBe(['Bystander']);
 });
 
+it('validates the onParentDelete policies before deleting anything', function () {
+    $record = Article::query()->find($this->target->getKey());
+    $relations = $record->getMongoRelation();
+    $relations['comments']['onParentDelete'] = 'cascade-please';
+    (fn () => $this->mongoRelation = $relations)->call($record);
+
+    expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->delete($record))
+        ->toThrow(InvalidConfigurationException::class, 'onParentDelete');
+
+    expect(rawDocument('articles', $this->target->getKey()))->not->toBeNull()
+        ->and(array_column(rawDocument('categories', $this->news->getKey())['articles'], 'title'))->toContain('Target');
+});
+
 it('refuses to create a record through a parent relationship', function () {
     expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->create(['title' => 'Child'], null, $this->target))
         ->toThrow(AutoSyncConfigurationException::class, 'nested resource');
@@ -81,6 +98,21 @@ it('treats a model as synchronised outside a Resource page when any of its Resou
     Filament::setCurrentPanel(Panel::make()->id('native-only')->resources([NativeArticleResource::class]));
 
     expect(MongoAutoSyncDriver::resourceFor(null, Article::class))->toBe(NativeArticleResource::class);
+});
+
+it('resolves selected targets through the synchronised target Resource even when a native one is registered first', function () {
+    $tech = Category::query()->create(['name' => 'Tech', 'slug' => 'tech']);
+    Filament::setCurrentPanel(Panel::make()->id('native-target-first')->resources([NativeCategoryResource::class, CategoryResource::class, ArticleResource::class]));
+    CategoryResource::$scope = fn ($query) => $query->where('slug', 'news');
+
+    try {
+        expect(fn () => RelationshipPayload::build(new Article, ['categories' => [(string) $tech->getKey()]], creating: true))
+            ->toThrow(ValidationException::class);
+        expect(RelationshipPayload::build(new Article, ['categories' => [(string) $this->news->getKey()]], creating: true)['categories'])
+            ->toContain('"News"');
+    } finally {
+        CategoryResource::$scope = null;
+    }
 });
 
 it('lets a column without a record through the guard', function () {

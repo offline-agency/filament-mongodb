@@ -139,6 +139,12 @@ it('refuses the native write actions on a synchronised Resource before they writ
     'header DeleteAction' => [fn (Article $article) => livewire(EditGuardedArticle::class, ['record' => (string) $article->getKey()])->callAction('delete')],
     'DeleteAction with its own before() hook' => [fn (Article $article) => livewire(ListGuardedArticles::class)->callAction(TestAction::make('deleteHooked')->table($article))],
     'DeleteAction without modal and with its own before() hook' => [fn (Article $article) => livewire(ListGuardedArticles::class)->callAction(TestAction::make('deleteNow')->table($article))],
+    'exposed mountTableAction() of an action without modal' => [fn (Article $article) => livewire(ListGuardedArticles::class)->call('mountTableAction', 'deleteNow', (string) $article->getKey())],
+    'exposed mountTableBulkAction() + callMountedTableBulkAction()' => [fn (Article $article) => livewire(ListGuardedArticles::class)
+        ->call('mountTableBulkAction', 'delete', [(string) $article->getKey()])
+        ->call('callMountedTableBulkAction')],
+    'exposed replaceMountedTableAction()' => [fn (Article $article) => livewire(ListGuardedArticles::class)
+        ->call('replaceMountedTableAction', 'deleteNow', (string) $article->getKey())],
     'callMountedAction of a forged mounted action' => [fn (Article $article) => livewire(ListGuardedArticles::class)
         ->set('mountedActions', [['name' => 'deleteHooked', 'arguments' => [], 'context' => ['table' => true, 'recordKey' => (string) $article->getKey()]]])
         ->call('callMountedAction')],

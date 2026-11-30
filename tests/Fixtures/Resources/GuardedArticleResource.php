@@ -64,7 +64,7 @@ class GuardedArticleResource extends Resource implements SyncsWithMongoAutoSync
             ->recordActions([
                 ViewAction::make(), EditAction::make(), DeleteAction::make(), ReplicateAction::make(),
                 DeleteAction::make('deleteHooked')->before(fn () => null),
-                DeleteAction::make('deleteNow')->requiresConfirmation(false)->before(fn () => null), // runs from mountAction
+                DeleteAction::make('deleteNow')->modal(false)->before(fn () => null), // runs from mountAction
             ])
             ->toolbarActions([BulkActionGroup::make([DeleteBulkAction::make()])]);
     }

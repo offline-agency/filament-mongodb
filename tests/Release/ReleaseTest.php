@@ -372,6 +372,25 @@ describe('GitHub API adapter after a failed upload', function () {
     });
 });
 
+describe('GitHub API adapter when a concurrent run uploads the asset first', function () {
+    beforeEach(function () {
+        [$this->server, $this->state, $this->env] = fakeGitHub(env: ['FAKE_GITHUB_UPLOAD_RACE' => '1']);
+    });
+
+    afterEach(fn () => proc_terminate($this->server));
+
+    it('accepts the asset the other run uploaded and never replaces it', function () {
+        $asset = tempnam(sys_get_temp_dir(), 'asset');
+        file_put_contents($asset, '{}');
+
+        [$code, , $err] = runRelease(['publish', '--sha', str_repeat('d', 40), '--bump', 'patch', '--notes', notesFile(), '--asset', $asset], $this->env);
+
+        $state = json_decode(file_get_contents($this->state), true);
+        expect($code)->toBe(0, $err)
+            ->and($state['assets']['v0.1.0'])->toBe([basename($asset) => 'uploaded by the other run']);
+    });
+});
+
 describe('GitHub API adapter under a race', function () {
     beforeEach(function () {
         [$this->server, $this->state, $this->env] = fakeGitHub('v0.1.0='.str_repeat('d', 40));

@@ -66,6 +66,14 @@ if ($method === 'POST' && preg_match('#^/uploads/(.+)/assets$#', $path, $m)) {
 
         return $respond(502, ['message' => 'Bad Gateway']);
     }
+    if (getenv('FAKE_GITHUB_UPLOAD_RACE') && ! isset($state['upload_raced'])) {
+        // a concurrent run uploads the same asset first
+        $state['upload_raced'] = true;
+        $state['assets'][$m[1]][$_GET['name']] = 'uploaded by the other run';
+    }
+    if (isset($state['assets'][$m[1]][$_GET['name']])) {
+        return $respond(422, ['message' => 'Validation Failed', 'errors' => [['code' => 'already_exists', 'field' => 'name']]]);
+    }
     $state['assets'][$m[1]][$_GET['name']] = file_get_contents('php://input');
 
     return $respond(201, ['name' => $_GET['name']]);

@@ -121,7 +121,8 @@ final class Publisher
         if ($present === null) {
             $this->remote->createRelease($tag, $notes);
             $this->log[] = "release {$tag} created";
-            $present = [];
+            // read again: a concurrent run may have created the release and uploaded its assets meanwhile
+            $present = $this->remote->releaseAssets($tag) ?? [];
         }
 
         // a rerun completes a release whose asset upload failed; an existing asset is never replaced
@@ -344,6 +345,9 @@ final class GitHubRemote implements Remote
         $release = $this->release($tag) ?? throw new ReleaseError("Release {$tag} disappeared before its assets were uploaded.");
         $url = preg_replace('/\{.*\}$/', '', $release['upload_url']).'?name='.rawurlencode(basename($path));
         [$status] = $this->request('POST', $url, file_get_contents($path), 'application/json');
+        if ($status === 422 && in_array(basename($path), $this->releaseAssets($tag) ?? [], true)) {
+            return; // uploaded by a concurrent run: an existing asset is never replaced
+        }
         $this->expect($status, [201], 'upload '.basename($path));
     }
 

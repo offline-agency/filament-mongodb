@@ -279,6 +279,9 @@ it('reports a failed bulk deletion instead of a success', function () {
 it('keeps the record and its inverse copies when the model vetoes the deletion, and reports a failure', function () {
     $article = createArticle('Vetoed', [$this->news, $this->tech]);
     $id = (string) $article->getKey();
+    livewire(CommentsRelationManager::class, ['ownerRecord' => $article, 'pageClass' => EditArticle::class])
+        ->callAction(TestAction::make('create')->table(), ['body' => 'Keep me']);
+    expect(Comment::query()->where('article_id', $id)->count())->toBe(1);
     Article::deleting(fn () => false);
 
     livewire(EditArticle::class, ['record' => $id])
@@ -288,7 +291,8 @@ it('keeps the record and its inverse copies when the model vetoes the deletion, 
     expect(rawDocument('articles', $id))->not->toBeNull()
         ->and(array_keys(copiesOn($this->news)))->toBe([$id])
         ->and(array_keys(copiesOn($this->tech)))->toBe([$id])
-        ->and(copiesOn($this->news)[$id]['title'])->toBe('Vetoed');
+        ->and(copiesOn($this->news)[$id]['title'])->toBe('Vetoed')
+        ->and(Comment::query()->where('article_id', $id)->count())->toBe(1); // referenced children kept
 
     livewire(ListArticles::class)
         ->selectTableRecords([$id])
@@ -297,7 +301,8 @@ it('keeps the record and its inverse copies when the model vetoes the deletion, 
 
     expect(rawDocument('articles', $id))->not->toBeNull()
         ->and(array_keys(copiesOn($this->news)))->toBe([$id])
-        ->and(array_keys(copiesOn($this->tech)))->toBe([$id]);
+        ->and(array_keys(copiesOn($this->tech)))->toBe([$id])
+        ->and(Comment::query()->where('article_id', $id)->count())->toBe(1);
 });
 
 it('refuses a bulk deletion that would not fetch the records', function () {

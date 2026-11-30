@@ -12,8 +12,8 @@ use Illuminate\Http\Request;
 use OfflineAgency\FilamentMongoDB\Contracts\SyncsWithMongoAutoSync;
 use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
 use OfflineAgency\FilamentMongoDB\FilamentMongoDBPlugin;
+use OfflineAgency\MongoAutoSync\Helpers\SyncHelper;
 use OfflineAgency\MongoAutoSync\Http\Models\MDModel;
-use Throwable;
 
 /**
  * The write boundary of a synchronised Resource: Filament has validated, authorised and transformed the data;
@@ -148,38 +148,29 @@ final class MongoAutoSyncDriver
     }
 
     /**
-     * destroyWithSync() removes the target copies before delete(), and ignores a deletion that a `deleting`
-     * listener vetoed or that failed. The bridge then writes the copies back from the stored record, which still
-     * lists its targets, and reports the outcome to Filament: false for a veto, the exception for a failure.
+     * destroyWithSync() removes the target copies and the referenced children before delete(), and ignores a
+     * deletion that a `deleting` listener vetoes. The record's own delete() therefore runs first, as
+     * destroyWithSync() would run it (target sync enabled, same observer jobs): a veto or a failing listener
+     * leaves the record, its copies and its children untouched and is reported to Filament (false, or the
+     * exception). destroyWithSync() then removes the copies and the children; its own delete() finds the record
+     * gone and does nothing.
      */
     public function delete(MDModel $record): bool
     {
         $record = self::writable($record);
 
-        try {
-            $record->destroyWithSync();
-        } catch (Throwable $exception) {
-            self::restoreCopies($record);
-
-            throw $exception;
+        // destroyWithSync() validates these before deleting anything: keep that guarantee with delete() first
+        foreach ($record->getMongoRelation() as $relation) {
+            SyncHelper::deletesReferencedChildren($relation);
         }
 
-        if ($record->newQueryWithoutScopes()->whereKey($record->getKey())->exists()) {
-            self::restoreCopies($record);
-
+        if ($record->delete() !== true) {
             return false;
         }
 
+        $record->destroyWithSync();
+
         return true;
-    }
-
-    private static function restoreCopies(MDModel $record): void
-    {
-        /** @var MDModel|null $stored */
-        $stored = $record->newQueryWithoutScopes()->find($record->getKey());
-
-        // partial update without data: every relationship is kept and its target copies are written again
-        $stored?->updateWithSync(new Request, [], ['request_type' => 'partial']);
     }
 
     /**
