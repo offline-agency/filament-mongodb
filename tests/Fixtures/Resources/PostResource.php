@@ -63,6 +63,10 @@ class PostResource extends Resource
                 TextColumn::make('views')->sortable(),
                 TextColumn::make('published_at')->dateTime()->sortable(),
                 TextColumn::make('author.name')->searchable(),
+                // a referenced relationship of a referenced relationship
+                TextColumn::make('author.company.name')->searchable(),
+                // a raw BSON sub-document: no relationship
+                TextColumn::make('metadata.city')->searchable(),
                 TextColumn::make('body')->searchable(query: fn (Builder $query, string $search): Builder => $query->where('body', $search)),
                 TextColumn::make('secret')->searchable()->hidden(),
             ])
