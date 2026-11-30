@@ -157,6 +157,9 @@ final class MongoAutoSyncDriver
      * - once the record is deleted, destroyWithSync() removes the copies and the children, also when a `deleted`
      *   listener then fails (the exception is rethrown after the cleanup), and without deleting the record a
      *   second time (a soft-deleted instance stays marked as existing).
+     *
+     * The record is journaled before it is deleted (PendingDeletion): a cleanup that fails, or a process that
+     * stops, leaves a journal entry that `filament-mongodb:resume-deletions` finishes.
      */
     public function delete(MDModel $record): bool
     {
@@ -167,35 +170,48 @@ final class MongoAutoSyncDriver
             SyncHelper::deletesReferencedChildren($relation);
         }
 
+        $pending = PendingDeletion::open($record, $this->resource);
+
         try {
             $deleted = $record->delete() === true;
         } catch (Throwable $exception) {
-            if (! self::isStored($record)) {
-                self::cleanUp($record);
+            if (self::isStored($record)) {
+                $pending->discard();
+
+                throw $exception;
+            }
+
+            try {
+                // the `deleted` observer may have stopped before dispatching every background removal
+                $pending->finish(dispatchJobs: true);
+            } catch (Throwable) {
+                // journaled with its error; the deletion failure is the one reported
             }
 
             throw $exception;
         }
 
-        if ($deleted) {
-            self::cleanUp($record);
+        if (! $deleted) {
+            $pending->discard();
+
+            return false;
         }
 
-        return $deleted;
+        $pending->finish(dispatchJobs: false);
+
+        return true;
     }
 
-    private static function isStored(MDModel $record): bool
+    /**
+     * Whether the record is still stored and not soft-deleted.
+     *
+     * @internal
+     */
+    public static function isStored(MDModel $record): bool
     {
         $stored = $record->newQueryWithoutScopes()->find($record->getKey());
 
         return $stored instanceof MDModel && ! (method_exists($stored, 'trashed') && $stored->trashed());
-    }
-
-    private static function cleanUp(MDModel $record): void
-    {
-        // destroyWithSync()'s own delete() then returns without writing or firing events
-        $record->exists = false;
-        $record->destroyWithSync();
     }
 
     /**

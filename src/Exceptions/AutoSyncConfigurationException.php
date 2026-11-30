@@ -66,4 +66,14 @@ final class AutoSyncConfigurationException extends LogicException
     {
         return new self("The bulk delete of the synchronised resource [{$resource}] must fetch the selected records (->fetchSelectedRecords()): a query delete would skip destroyWithSync().");
     }
+
+    public static function unknownPendingDeletion(string $model): self
+    {
+        return new self("The pending deletion names [{$model}], which is not an Auto Sync model of this application: finish or remove that journal entry by hand.");
+    }
+
+    public static function notMongoConnection(string $connection): self
+    {
+        return new self("The connection [{$connection}] is not a MongoDB connection: synchronised deletions are journaled in the record's own MongoDB database.");
+    }
 }

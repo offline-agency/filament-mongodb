@@ -1,0 +1,64 @@
+<?php
+
+namespace OfflineAgency\FilamentMongoDB\Commands;
+
+use Illuminate\Console\Command;
+use OfflineAgency\FilamentMongoDB\AutoSync\MongoAutoSyncDriver;
+use OfflineAgency\FilamentMongoDB\AutoSync\PendingDeletion;
+use Throwable;
+
+/**
+ * Lists the synchronised deletions that did not finish and finishes them (see PendingDeletion).
+ */
+final class ResumeDeletionsCommand extends Command
+{
+    protected $signature = 'filament-mongodb:resume-deletions
+        {--connection= : The MongoDB connection of the journal (default: the default connection)}
+        {--dry-run : List the pending deletions without finishing them}';
+
+    protected $description = 'Finish the synchronised deletions whose cleanup of children or target copies did not complete';
+
+    public function handle(): int
+    {
+        if (! MongoAutoSyncDriver::isInstalled()) {
+            $this->components->info('Auto Sync is not installed: there are no synchronised deletions.');
+
+            return self::SUCCESS;
+        }
+
+        $connection = $this->option('connection');
+        $entries = PendingDeletion::pending(is_string($connection) && $connection !== '' ? $connection : null);
+
+        if ($entries === []) {
+            $this->components->info('No pending deletion.');
+
+            return self::SUCCESS;
+        }
+
+        $failed = 0;
+
+        foreach ($entries as $entry) {
+            $label = sprintf('%s [%s] (%s, attempts: %d)', self::text($entry['model'] ?? null), self::text($entry['key'] ?? null), self::text($entry['status'] ?? null), is_int($entry['attempts'] ?? null) ? $entry['attempts'] : 0);
+
+            if ($this->option('dry-run')) {
+                $this->line($label.(isset($entry['error']) ? ' — '.self::text($entry['error']) : ''));
+
+                continue;
+            }
+
+            try {
+                $this->components->twoColumnDetail($label, PendingDeletion::resume($entry));
+            } catch (Throwable $exception) {
+                $failed++;
+                $this->components->twoColumnDetail($label, '<fg=red>failed</>: '.$exception->getMessage());
+            }
+        }
+
+        return $failed === 0 ? self::SUCCESS : self::FAILURE;
+    }
+
+    private static function text(mixed $value): string
+    {
+        return is_scalar($value) ? (string) $value : '';
+    }
+}

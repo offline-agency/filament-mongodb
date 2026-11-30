@@ -1,0 +1,243 @@
+<?php
+
+/*
+ * A synchronised deletion is journaled before the record is deleted, and an interrupted cleanup of its
+ * referenced children or target copies is finished by filament-mongodb:resume-deletions, also from a fresh
+ * process and when the record is gone.
+ */
+
+use Filament\Actions\Testing\TestAction;
+use Illuminate\Queue\NullQueue;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Queue;
+use OfflineAgency\FilamentMongoDB\AutoSync\MongoAutoSyncDriver;
+use OfflineAgency\FilamentMongoDB\AutoSync\PendingDeletion;
+use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Article;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Category;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Comment;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\TrashableArticle;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\CreateArticle;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\EditArticle;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\ListArticles;
+use OfflineAgency\MongoAutoSync\Exceptions\InvalidConfigurationException;
+
+use function Pest\Livewire\livewire;
+
+beforeEach(function () {
+    editor();
+    $this->news = Category::query()->create(['name' => 'News', 'slug' => 'news']);
+    $this->tech = Category::query()->create(['name' => 'Tech', 'slug' => 'tech']);
+});
+
+function linkedArticle(string $title, array $categories, Category $primary, int $comments = 3): Article
+{
+    livewire(CreateArticle::class)
+        ->fillForm([
+            'title' => $title,
+            'status' => 'draft',
+            'categories' => array_map(fn (Category $category) => (string) $category->getKey(), $categories),
+            'primary_category' => (string) $primary->getKey(),
+        ])
+        ->call('create')
+        ->assertHasNoFormErrors();
+    $article = Article::query()->where('title', $title)->sole();
+
+    for ($i = 1; $i <= $comments; $i++) {
+        Comment::query()->create(['body' => "{$title} {$i}", 'article_id' => (string) $article->getKey()]);
+    }
+
+    return $article;
+}
+
+/**
+ * Every place the article is still referenced, read back from MongoDB.
+ *
+ * @return array{article: bool, comments: int, copies: list<string>}
+ */
+function traces(Article $article): array
+{
+    $id = (string) $article->getKey();
+    $copies = [];
+    foreach (DB::connection('mongodb')->getDatabase()->selectCollection('categories')->find([], ['typeMap' => ['root' => 'array', 'document' => 'array', 'array' => 'array']]) as $category) {
+        foreach (['articles', 'primary_articles'] as $relation) {
+            foreach ($category[$relation] ?? [] as $copy) {
+                if ((string) $copy['ref_id'] === $id) {
+                    $copies[] = "{$category['slug']}.{$relation}";
+                }
+            }
+        }
+    }
+    sort($copies);
+
+    return [
+        'article' => rawDocument('articles', $id) !== null,
+        'comments' => DB::connection('mongodb')->getDatabase()->selectCollection('comments')->countDocuments(['article_id' => $id]),
+        'copies' => $copies,
+    ];
+}
+
+function journal(): array
+{
+    return PendingDeletion::pending();
+}
+
+/**
+ * A new application on the same database: the listeners and the failing queue of the failed attempt are gone.
+ */
+function restartApplication(): void
+{
+    test()->refreshApplication();
+    usePanel('admin');
+}
+
+it('finishes a cleanup that failed partway through, from a fresh process, and is idempotent', function () {
+    $article = linkedArticle('Interrupted', [$this->news, $this->tech], $this->news);
+    $other = linkedArticle('Other', [$this->news], $this->tech, comments: 1);
+    expect(traces($article))->toBe(['article' => true, 'comments' => 3, 'copies' => ['news.articles', 'news.primary_articles', 'tech.articles']]);
+
+    // the second comment cannot be deleted: the first is gone, the third remains
+    Comment::deleting(fn (Comment $comment) => $comment->body === 'Interrupted 2' ? throw new RuntimeException('child delete failed') : null);
+
+    expect(fn () => livewire(EditArticle::class, ['record' => (string) $article->getKey()])->callAction('delete'))
+        ->toThrow(RuntimeException::class, 'child delete failed');
+
+    expect(traces($article)['article'])->toBeFalse()
+        ->and(traces($article)['comments'])->toBe(2)
+        ->and(journal())->toHaveCount(1)
+        ->and(journal()[0])->toMatchArray(['model' => Article::class, 'key' => (string) $article->getKey(), 'status' => 'failed', 'resource' => ArticleResource::class, 'connection' => 'mongodb'])
+        ->and(journal()[0]['error'])->toContain('child delete failed');
+
+    restartApplication();
+
+    $this->artisan('filament-mongodb:resume-deletions', ['--dry-run' => true])
+        ->expectsOutputToContain(Article::class.' ['.$article->getKey().'] (failed, attempts: 0) — RuntimeException: child delete failed')
+        ->assertSuccessful();
+    expect(journal())->toHaveCount(1);
+
+    $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('finished')->assertSuccessful();
+
+    expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+        ->and(journal())->toBe([])
+        ->and(traces($other))->toBe(['article' => true, 'comments' => 1, 'copies' => ['news.articles', 'tech.primary_articles']]);
+
+    $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('No pending deletion')->assertSuccessful();
+    expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+        ->and(traces($other)['copies'])->toBe(['news.articles', 'tech.primary_articles']);
+});
+
+it('keeps a failed resume pending with its error, and finishes it on the next attempt', function () {
+    $article = linkedArticle('Twice', [$this->news], $this->tech);
+    Comment::deleting(fn () => throw new RuntimeException('still failing'));
+
+    expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->delete($article))->toThrow(RuntimeException::class);
+    $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('still failing')->assertFailed();
+    expect(journal()[0])->toMatchArray(['status' => 'failed', 'attempts' => 1]);
+
+    restartApplication();
+    $this->artisan('filament-mongodb:resume-deletions')->assertSuccessful();
+
+    expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+        ->and(journal())->toBe([]);
+});
+
+it('finishes the background removals when the queue cannot dispatch them', function () {
+    $article = linkedArticle('Queued', [$this->news, $this->tech], $this->tech);
+
+    config()->set('laravel-mongo-auto-sync.use_background_sync', true);
+    Queue::extend('unavailable', fn () => new class
+    {
+        public function connect(array $config): NullQueue
+        {
+            return new class extends NullQueue
+            {
+                public function push($job, $data = '', $queue = null)
+                {
+                    throw new RuntimeException('queue unavailable');
+                }
+            };
+        }
+    });
+    config()->set('queue.connections.unavailable', ['driver' => 'unavailable']);
+    config()->set('queue.default', 'unavailable');
+
+    expect(fn () => livewire(ListArticles::class)->callAction(TestAction::make('delete')->table($article)))
+        ->toThrow(RuntimeException::class, 'queue unavailable');
+
+    // the record and its children are gone; the copies wait for jobs that were never queued
+    expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => ['news.articles', 'tech.articles', 'tech.primary_articles']])
+        ->and(journal()[0]['status'])->toBe('failed');
+
+    restartApplication();
+    config()->set('laravel-mongo-auto-sync.use_background_sync', true); // the worker runs the jobs (sync queue)
+
+    $this->artisan('filament-mongodb:resume-deletions')->assertSuccessful();
+    expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+        ->and(journal())->toBe([]);
+
+    $this->artisan('filament-mongodb:resume-deletions')->assertSuccessful();
+    expect(traces($article)['copies'])->toBe([]);
+});
+
+it('drops the entry of a record the process never deleted', function () {
+    $article = linkedArticle('Stopped', [$this->news], $this->news);
+    // the process stopped after journaling, before delete()
+    PendingDeletion::open($article, ArticleResource::class);
+
+    restartApplication();
+    $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('not deleted')->assertSuccessful();
+
+    expect(traces($article))->toBe(['article' => true, 'comments' => 3, 'copies' => ['news.articles', 'news.primary_articles']])
+        ->and(journal())->toBe([]);
+});
+
+it('leaves no journal entry for a vetoed, refused, completed or soft deletion', function () {
+    $driver = MongoAutoSyncDriver::forResource(ArticleResource::class);
+
+    $vetoed = linkedArticle('Vetoed', [$this->news], $this->news);
+    Article::deleting(fn (Article $article) => $article->title === 'Vetoed' ? false : null);
+    expect($driver->delete($vetoed))->toBeFalse()
+        ->and(traces($vetoed))->toBe(['article' => true, 'comments' => 3, 'copies' => ['news.articles', 'news.primary_articles']]);
+
+    $refused = linkedArticle('Refused', [$this->news], $this->news);
+    $record = Article::query()->find($refused->getKey());
+    $relations = $record->getMongoRelation();
+    $relations['comments']['onParentDelete'] = 'cascade-please';
+    (fn () => $this->mongoRelation = $relations)->call($record);
+    expect(fn () => $driver->delete($record))->toThrow(InvalidConfigurationException::class, 'onParentDelete');
+
+    $listener = linkedArticle('Listener', [$this->tech], $this->tech);
+    Article::deleted(fn (Article $article) => $article->title === 'Listener' ? throw new RuntimeException('listener failed') : null);
+    expect(fn () => $driver->delete($listener))->toThrow(RuntimeException::class, 'listener failed');
+    expect(traces($listener))->toBe(['article' => false, 'comments' => 0, 'copies' => []]);
+
+    $soft = linkedArticle('Soft', [$this->tech], $this->tech);
+    $events = 0;
+    TrashableArticle::deleted(function () use (&$events) {
+        $events++;
+    });
+    expect($driver->delete(TrashableArticle::query()->find($soft->getKey())))->toBeTrue()
+        ->and($events)->toBe(1)
+        ->and(rawDocument('articles', $soft->getKey())['deleted_at'])->not->toBeNull();
+
+    expect(journal())->toBe([]);
+});
+
+it('reports a journal entry it cannot finish', function () {
+    DB::connection('mongodb')->getDatabase()->selectCollection(PendingDeletion::COLLECTION)->insertOne(['model' => 'App\\Gone', 'key' => '1', 'status' => 'pending']);
+
+    $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('not an Auto Sync model')->assertFailed();
+    expect(fn () => PendingDeletion::resume(['model' => ['not a class']]))->toThrow(AutoSyncConfigurationException::class, '[array]')
+        ->and(fn () => PendingDeletion::pending('sqlite'))->toThrow(AutoSyncConfigurationException::class, 'not a MongoDB connection');
+});
+
+it('has nothing to resume without Auto Sync', function () {
+    MongoAutoSyncDriver::$upstreamModel = 'Missing\\AutoSync\\MDModel';
+
+    try {
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('Auto Sync is not installed')->assertSuccessful();
+    } finally {
+        MongoAutoSyncDriver::$upstreamModel = 'OfflineAgency\MongoAutoSync\Http\Models\MDModel';
+    }
+});
