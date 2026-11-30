@@ -109,8 +109,13 @@ jobs:
           path: build/coverage/clover.xml
 
   standard-consumer:
-    name: Consumer without Auto Sync
+    name: Consumer without Auto Sync · Filament ${{ matrix.filament }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # the lowest advertised Filament (composer.json) and the latest one Composer resolves
+        filament: ['5.12.1', 'latest']
     services:
       mongodb:
         image: mongo:8.0
@@ -130,6 +135,15 @@ jobs:
       - run: scripts/consumer-standard.sh "$RUNNER_TEMP/standard"
         env:
           MONGODB_URI: mongodb://127.0.0.1:27017
+          FILAMENT_VERSION: ${{ matrix.filament != 'latest' && matrix.filament || '' }}
+      - name: Composer rejects the Filament release below the advertised minimum
+        if: matrix.filament != 'latest'
+        working-directory: ${{ runner.temp }}/standard/consumer
+        run: |
+          if composer require --dry-run --no-interaction --no-security-blocking filament/filament:5.12.0; then
+            echo "filament/filament 5.12.0 was accepted" >&2
+            exit 1
+          fi
 
   blog-consumer:
     name: Blog consumer · Telescope ${{ matrix.profile }}

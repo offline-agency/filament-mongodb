@@ -2,6 +2,7 @@
 
 use App\AdminPanelProvider;
 use App\Filament\Resources\Flagged\Pages\CreateFlaggedNote;
+use App\Filament\Resources\NoteResource;
 use App\Filament\Resources\Notes\Pages\CreateNote;
 use App\Filament\Resources\Notes\Pages\EditNote;
 use App\Filament\Resources\Notes\Pages\ListNotes;
@@ -52,6 +53,26 @@ it('creates, edits, searches and deletes a note on MongoDB', function () {
     livewire(ListNotes::class)->searchTable('EDITED')->assertCanSeeTableRecords([$first])->assertCountTableRecords(1)
         ->callAction(TestAction::make('delete')->table($first));
     expect(stored($first->getKey()))->toBeNull()->and(Note::query()->count())->toBe(1);
+});
+
+it('searches visible columns only, including a conditionally visible one', function () {
+    $alpha = Note::query()->create(['title' => 'Alpha', 'body' => 'secret body', 'tag' => 'urgent']);
+    $beta = Note::query()->create(['title' => 'Beta (1+1)', 'body' => 'plain', 'tag' => 'later']);
+
+    livewire(ListNotes::class)->searchTable('alpha')->assertCanSeeTableRecords([$alpha])->assertCanNotSeeTableRecords([$beta]);
+    // a regular expression metacharacter is matched literally
+    livewire(ListNotes::class)->searchTable('(1+1)')->assertCanSeeTableRecords([$beta])->assertCountTableRecords(1);
+    // the hidden body column is not searched
+    livewire(ListNotes::class)->searchTable('secret')->assertCountTableRecords(0);
+    // the tag column is searched only while visible
+    livewire(ListNotes::class)->searchTable('urgent')->assertCountTableRecords(0);
+
+    NoteResource::$showTag = true;
+    try {
+        livewire(ListNotes::class)->searchTable('urgent')->assertCanSeeTableRecords([$alpha])->assertCountTableRecords(1);
+    } finally {
+        NoteResource::$showTag = false;
+    }
 });
 
 it('refuses a Resource that asks for Auto Sync with the install instruction, before writing', function () {

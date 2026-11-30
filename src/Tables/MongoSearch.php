@@ -45,7 +45,9 @@ final class MongoSearch
                 $isFirst = true;
 
                 foreach ($table->getColumns() as $column) {
-                    if ($column->getCloneForRecord(null)->isHidden() || ! $column->isGloballySearchable()) {
+                    // the table query is built before any row binds a record to the column: its visibility is
+                    // evaluated without one, as Filament's own search does
+                    if ($column->isHidden() || ! $column->isGloballySearchable()) {
                         continue;
                     }
 

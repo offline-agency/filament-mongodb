@@ -8,5 +8,5 @@ class Note extends Model
 {
     protected $connection = 'mongodb';
 
-    protected $fillable = ['title', 'body'];
+    protected $fillable = ['title', 'body', 'tag'];
 }
