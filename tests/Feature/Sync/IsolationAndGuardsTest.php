@@ -469,6 +469,97 @@ it('counts the whole selection when a custom query deletion does not return a co
         ->and(rawDocument('articles', $second->getKey()))->toBeNull();
 });
 
+/**
+ * Replaces the query deletion of Article (the onDelete() handler Filament's selected records query runs).
+ */
+function articleQueryDeletion(Closure $handler): void
+{
+    Article::addGlobalScope('customDelete', new class($handler) implements Scope
+    {
+        public function __construct(private readonly Closure $handler) {}
+
+        public function apply(EloquentBuilder $builder, Model $model): void {}
+
+        public function extend(EloquentBuilder $builder): void
+        {
+            $builder->onDelete($this->handler);
+        }
+    });
+}
+
+dataset('native query deletion results', [
+    // the handler's return value => the records it deleted (of First, Second), the notification
+    'false: nothing deleted' => [fn (EloquentBuilder $builder) => false, [], 'none'],
+    'false after deleting one' => [function (EloquentBuilder $builder) {
+        $builder->toBase()->where('title', 'First')->delete();
+
+        return false;
+    }, ['First'], 'none'],
+    'the count 0' => [fn (EloquentBuilder $builder) => 0, [], 'none'],
+    'the count 1, one deleted' => [fn (EloquentBuilder $builder) => $builder->toBase()->where('title', 'First')->delete(), ['First'], 'partial'],
+    'the count 2' => [fn (EloquentBuilder $builder) => $builder->toBase()->delete(), ['First', 'Second'], 'all'],
+    'a negative count' => [fn (EloquentBuilder $builder) => -1, [], 'none'],
+    'a count above the selection' => [fn (EloquentBuilder $builder) => $builder->toBase()->delete() + 5, ['First', 'Second'], 'all'],
+    'null after deleting one' => [function (EloquentBuilder $builder) {
+        $builder->toBase()->where('title', 'Second')->delete();
+    }, ['Second'], 'partial'],
+    'true without deleting' => [fn (EloquentBuilder $builder) => true, [], 'none'],
+]);
+
+it('reports the records a native query deletion actually deleted', function (Closure $handler, array $deleted, string $outcome) {
+    [$first, $second, $unselected] = seedRecords(Article::class, [['title' => 'First', 'status' => 'draft'], ['title' => 'Second', 'status' => 'draft'], ['title' => 'Unselected', 'status' => 'draft']]);
+    articleQueryDeletion($handler);
+
+    try {
+        livewire(ListNativeArticles::class)
+            ->selectTableRecords([$first->getKey(), $second->getKey()])
+            ->callAction(TestAction::make('deleteByQuery')->table()->bulk())
+            ->assertNotified(match ($outcome) {
+                'all' => __('filament-actions::delete.multiple.notifications.deleted.title'),
+                'partial' => trans_choice('filament-actions::delete.multiple.notifications.deleted_partial.title', 1, ['count' => 1, 'total' => 2]),
+                'none' => trans_choice('filament-actions::delete.multiple.notifications.deleted_none.title', 2, ['count' => 2, 'total' => 2]),
+            });
+    } finally {
+        Article::clearBootedModels();
+    }
+
+    $stored = fn (Article $article) => rawDocument('articles', $article->getKey()) !== null;
+    expect(array_values(array_map(fn (Article $article) => $article->title, array_filter([$first, $second], fn ($article) => ! $stored($article)))))->toBe($deleted)
+        ->and($stored($unselected))->toBeTrue();
+})->with('native query deletion results');
+
+it('reports a complete failure when the records left by an indeterminate query deletion cannot be counted', function () {
+    [$first, $second] = seedRecords(Article::class, [['title' => 'First', 'status' => 'draft'], ['title' => 'Second', 'status' => 'draft']]);
+    $handled = false;
+    articleQueryDeletion(function () use (&$handled) {
+        $handled = true;
+
+        return true;
+    });
+    // the first query that follows the deletion (the count of the records left) fails, not the table's render
+    $failed = false;
+    Article::addGlobalScope('failingAfterDelete', function () use (&$handled, &$failed) {
+        if ($handled && ! $failed) {
+            $failed = true;
+
+            throw new RuntimeException('count failed');
+        }
+    });
+
+    try {
+        livewire(ListNativeArticles::class)
+            ->selectTableRecords([$first->getKey(), $second->getKey()])
+            ->callAction(TestAction::make('deleteByQuery')->table()->bulk())
+            ->assertNotified(trans_choice('filament-actions::delete.multiple.notifications.deleted_none.title', 2, ['count' => 2, 'total' => 2]));
+    } finally {
+        Article::clearBootedModels();
+    }
+
+    expect($failed)->toBeTrue()
+        ->and(rawDocument('articles', $first->getKey()))->not->toBeNull()
+        ->and(rawDocument('articles', $second->getKey()))->not->toBeNull();
+});
+
 it('lets a component-only save through when the form has no relationship component', function () {
     $article = Article::query()->create(['title' => 'Kept', 'status' => 'draft']);
     $page = livewire(EditArticle::class, ['record' => (string) $article->getKey()]);

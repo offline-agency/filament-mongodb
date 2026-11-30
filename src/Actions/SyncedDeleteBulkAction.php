@@ -31,13 +31,15 @@ class SyncedDeleteBulkAction extends DeleteBulkAction
                 $driver === null || throw AutoSyncConfigurationException::bulkDeleteWithoutRecords((string) $resource);
 
                 try {
-                    // the MongoDB builder returns the deleted count; a custom onDelete() handler may return anything
-                    $deleted = $action->getSelectedRecordsQuery()->delete();
-                    $action->reportBulkProcessingSuccessfulRecordsCount(is_int($deleted) ? $deleted : $action->getTotalSelectedRecordsCount());
+                    $result = $action->getSelectedRecordsQuery()->delete();
                 } catch (Throwable $exception) {
                     $action->reportCompleteBulkProcessingFailure();
                     report($exception);
+
+                    return;
                 }
+
+                self::reportQueryDeletion($action, $result);
 
                 return;
             }
@@ -60,5 +62,39 @@ class SyncedDeleteBulkAction extends DeleteBulkAction
                 }
             }
         });
+    }
+
+    /**
+     * The MongoDB builder returns the deleted count; a custom onDelete() handler may return anything. false is a
+     * failure of the whole selection, a count is taken as reported (within the selection), and any other value
+     * (true, null) is indeterminate: the records of the selection that are gone are counted, never assumed.
+     */
+    private static function reportQueryDeletion(DeleteBulkAction $action, mixed $result): void
+    {
+        $total = $action->getTotalSelectedRecordsCount();
+
+        if ($result === false) {
+            $action->reportCompleteBulkProcessingFailure();
+
+            return;
+        }
+
+        if (is_int($result)) {
+            $action->reportBulkProcessingSuccessfulRecordsCount(min(max($result, 0), $total));
+
+            return;
+        }
+
+        try {
+            $left = $action->getSelectedRecordsQuery()->count();
+        } catch (Throwable $exception) {
+            // the outcome is unknown: no record is reported as deleted
+            $action->reportCompleteBulkProcessingFailure();
+            report($exception);
+
+            return;
+        }
+
+        $action->reportBulkProcessingSuccessfulRecordsCount(min(max($total - $left, 0), $total));
     }
 }
