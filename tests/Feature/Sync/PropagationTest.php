@@ -7,10 +7,13 @@
 
 use Filament\Actions\Testing\TestAction;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Validation\ValidationException;
 use MongoDB\BSON\UTCDateTime;
+use OfflineAgency\FilamentMongoDB\AutoSync\MongoAutoSyncDriver;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Article;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Category;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Comment;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\CreateArticle;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\EditArticle;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\ListArticles;
@@ -314,4 +317,38 @@ it('refuses a bulk deletion that would not fetch the records', function () {
         ->toThrow(LogicException::class, 'must fetch the selected records');
 
     expect(Article::query()->count())->toBe(1)->and(copiesOn($this->news))->not->toBe([]);
+});
+
+it('resolves documents sent by the Resource through the target Resource query, like ids', function () {
+    $article = createArticle('Linked', [$this->news], $this->news);
+    $before = rawDocument('articles', $article->getKey());
+    $driver = MongoAutoSyncDriver::forResource(ArticleResource::class);
+    // the category Resource grants News and Life only
+    CategoryResource::$scope = fn ($query) => $query->where('slug', '!=', 'tech');
+
+    try {
+        foreach (['categories' => json_encode([['ref_id' => (string) $this->tech->getKey(), 'name' => 'Tech']]), 'primary_category' => ['ref_id' => (string) $this->tech->getKey(), 'name' => 'Tech']] as $relationship => $payload) {
+            expect(fn () => $driver->update(Article::query()->findOrFail($article->getKey()), [$relationship => $payload]))
+                ->toThrow(ValidationException::class);
+        }
+
+        expect(rawDocument('articles', $article->getKey()))->toEqual($before)
+            ->and(copiesOn($this->tech))->toBe([])
+            ->and(copiesOn($this->tech, 'primary_articles'))->toBe([])
+            ->and(array_keys(copiesOn($this->news)))->toBe([(string) $article->getKey()]);
+
+        // a permitted target sent with an outdated name is copied with its stored values
+        $driver->update(Article::query()->findOrFail($article->getKey()), [
+            'categories' => json_encode([['ref_id' => (string) $this->life->getKey(), 'name' => 'Outdated', 'slug' => 'forged']]),
+        ]);
+
+        $stored = rawDocument('articles', $article->getKey());
+        expect($stored['categories'])->toHaveCount(1)
+            ->and($stored['categories'][0])->toMatchArray(['ref_id' => (string) $this->life->getKey(), 'name' => 'Life', 'slug' => 'life'])
+            ->and(array_keys(copiesOn($this->life)))->toBe([(string) $article->getKey()])
+            ->and(copiesOn($this->news))->toBe([])
+            ->and((string) $stored['primary_category']['ref_id'])->toBe((string) $this->news->getKey());
+    } finally {
+        CategoryResource::$scope = null;
+    }
 });

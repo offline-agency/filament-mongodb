@@ -16,8 +16,9 @@ use OfflineAgency\MongoAutoSync\Http\Models\MDModel;
  * Turns the validated Filament form state into the additional data of storeWithSync() / updateWithSync().
  *
  * Plain fields are passed as they are. A relationship of $mongoRelation is sent in the format Auto Sync reads: a
- * JSON string of documents. A select holds ids, so for an EmbedsOne / EmbedsMany relationship with a target the
- * documents are the mini models built from the stored targets. A relationship key that is not in the state is
+ * JSON string of documents. For an EmbedsOne / EmbedsMany relationship with a target, every accepted
+ * representation (ids, documents with a ref_id, or a JSON string of either) is reduced to ids and resolved through
+ * the scoped target query; the documents are the mini models built from the stored targets. A relationship key that is not in the state is
  * not sent: the request is partial, and Auto Sync keeps the stored relationship (and still refreshes the copies
  * on its targets). An empty value ([] / null / '') is an explicit clear.
  *
@@ -93,6 +94,11 @@ final class RelationshipPayload
             return $isMany ? '[]' : null;
         }
 
+        if (in_array($type, ['EmbedsMany', 'EmbedsOne'], true) && self::hasTarget($relation)) {
+            return self::encodeTargets($model, $key, $relation, $value, "{$statePath}.{$key}");
+        }
+
+        // a relationship without a target: the documents are Auto Sync's to validate
         // an already encoded payload (built by the Resource, e.g. in mutateFormDataBeforeSave()) is kept as it is
         if (is_string($value) && is_array(json_decode($value, true))) {
             return $value;
@@ -109,22 +115,64 @@ final class RelationshipPayload
             return (string) json_encode($values);
         }
 
-        if (! in_array($type, ['EmbedsMany', 'EmbedsOne'], true) || ! self::hasTarget($relation)) {
-            throw AutoSyncConfigurationException::unsupportedRelationshipValue($model::class, $key, 'ids can only be resolved for an EmbedsOne / EmbedsMany relationship with a modelTarget; send documents (or a JSON string) instead.');
+        throw AutoSyncConfigurationException::unsupportedRelationshipValue($model::class, $key, 'ids can only be resolved for an EmbedsOne / EmbedsMany relationship with a modelTarget; send documents (or a JSON string) instead.');
+    }
+
+    /**
+     * An EmbedsOne / EmbedsMany relationship with a target: whatever the representation (ids, documents, a JSON
+     * string of either), the targets are resolved through the scoped target query and the copies are rebuilt
+     * from the stored targets, never from the submitted values.
+     *
+     * @param  array<string, mixed>  $relation
+     *
+     * @throws ValidationException when a reference is malformed, missing or outside the scoped target query
+     */
+    private static function encodeTargets(MDModel $model, string $key, array $relation, mixed $value, string $errorKey): string
+    {
+        if (is_string($value)) {
+            $decoded = json_decode($value, true);
+            $value = is_array($decoded) ? $decoded : $value;
         }
 
-        return (string) json_encode(self::miniDocuments($relation, $values, "{$statePath}.{$key}"));
+        // a single document (EmbedsOne, or a JSON object) rather than a list
+        if (is_array($value) && array_key_exists('ref_id', $value)) {
+            $value = [$value];
+        }
+
+        $ids = [];
+        foreach (is_array($value) ? $value : [$value] as $item) {
+            $ids[] = self::referenceId(is_array($item) ? ($item['ref_id'] ?? null) : $item, $errorKey);
+        }
+        $ids = array_values(array_unique($ids));
+
+        if ($relation['type'] === 'EmbedsOne' && count($ids) > 1) {
+            throw AutoSyncConfigurationException::unsupportedRelationshipValue($model::class, $key, 'an EmbedsOne / HasOne relationship takes a single value.');
+        }
+
+        return (string) json_encode(self::miniDocuments($relation, $ids, $errorKey));
+    }
+
+    private static function referenceId(mixed $id, string $errorKey): string
+    {
+        if ((is_string($id) && $id !== '') || is_int($id) || $id instanceof ObjectId) {
+            return (string) $id;
+        }
+
+        throw self::invalidReference($errorKey);
+    }
+
+    private static function invalidReference(string $errorKey): ValidationException
+    {
+        return ValidationException::withMessages([$errorKey => __('validation.exists', ['attribute' => $errorKey])]);
     }
 
     /**
      * @param  array<string, mixed>  $relation
-     * @param  list<mixed>  $ids
+     * @param  list<string>  $ids  distinct, in the order chosen in the form
      * @return list<array<string, mixed>>
      */
     private static function miniDocuments(array $relation, array $ids, string $errorKey): array
     {
-        $ids = array_values(array_unique(array_map(static fn (mixed $id): string => is_scalar($id) || $id instanceof ObjectId ? (string) $id : '', $ids)));
-
         /** @var class-string<MDModel> $targetClass */
         $targetClass = $relation['modelTarget'];
         /** @var class-string<MDModel> $miniClass */
@@ -135,7 +183,7 @@ final class RelationshipPayload
         $targets = self::targetQuery($targetClass)->whereKey($ids)->get()->keyBy(static fn (Model $target): string => self::key($target));
 
         if (count($targets) !== count($ids)) {
-            throw ValidationException::withMessages([$errorKey => __('validation.exists', ['attribute' => $errorKey])]);
+            throw self::invalidReference($errorKey);
         }
 
         $fields = array_keys((new $miniClass)->getItems());
