@@ -1,0 +1,99 @@
+name: Blog consumer
+
+# The sync-path consumer: offline-agency/laravel-mongodb-blog at a pinned commit, with this package installed by
+# Composer from the checked-out commit, the Filament overlay of consumers/blog and one Telescope profile.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      profile:
+        description: recording | disabled | absent
+        type: string
+        required: true
+      blog-ref:
+        type: string
+        default: 12962e7053066fa7c7e89a2ea9d7bb96c72a88d1
+      auto-sync-update:
+        description: Update Auto Sync to the current develop before testing (compatibility check)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  blog:
+    name: Blog · ${{ inputs.profile }}
+    runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongo:8.0
+        ports: ['27017:27017']
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ ping: 1 }).ok'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      MONGO_PORT: '27017'
+      TELEMETRY_PROFILE: ${{ inputs.profile }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: shivammathur/setup-php@v2
+        with:
+          # the blog requires PHP ^8.6
+          php-version: '8.6'
+          extensions: mongodb, pdo_sqlite
+          coverage: none
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: Install the blog with this package
+        env:
+          TELESCOPE: ${{ inputs.profile == 'absent' && 'absent' || 'installed' }}
+          PLAYWRIGHT_INSTALL_FLAGS: --with-deps
+          BLOG_REF: ${{ inputs.blog-ref }}
+        run: consumers/blog/install.sh "$RUNNER_TEMP/consumer" "$BLOG_REF"
+      - name: Update Auto Sync to the current develop
+        if: inputs.auto-sync-update
+        working-directory: ${{ runner.temp }}/consumer/blog
+        run: |
+          composer update --no-interaction --no-progress offline-agency/laravel-mongo-auto-sync
+          php "$GITHUB_WORKSPACE/scripts/release/release.php" manifest --lock composer.lock --out "$RUNNER_TEMP/develop-manifest.json"
+          echo "Auto Sync tested: $(jq -r .auto_sync_ref "$RUNNER_TEMP/develop-manifest.json")" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Filament, browser and telemetry tests
+        working-directory: ${{ runner.temp }}/consumer/blog
+        env:
+          TELESCOPE_ENABLED: ${{ inputs.profile == 'recording' && 'true' || 'false' }}
+        run: vendor/bin/pest tests/Feature/Filament tests/Browser tests/Telemetry
+      - name: The blog's own suite
+        working-directory: ${{ runner.temp }}/consumer/blog
+        env:
+          TELESCOPE_ENABLED: 'false'
+        run: vendor/bin/pest tests/Unit tests/Feature
+      - name: Benchmark (Telescope recording disabled)
+        if: inputs.profile == 'disabled'
+        working-directory: ${{ runner.temp }}/consumer/blog
+        env:
+          TELESCOPE_ENABLED: 'false'
+        run: vendor/bin/pest tests/FilamentBenchmark
+      - name: Mutation check
+        if: inputs.profile == 'disabled'
+        env:
+          TELESCOPE_ENABLED: 'false'
+        run: consumers/blog/mutation-check.sh "$RUNNER_TEMP/consumer"
+      - name: Versions
+        if: always()
+        run: cat "$RUNNER_TEMP/consumer/consumer-versions.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blog-${{ inputs.profile }}
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/consumer/consumer-versions.txt
+            ${{ runner.temp }}/consumer/mutation-*.log
+            ${{ runner.temp }}/consumer/blog/storage/benchmark/filament-bridge.json
+            ${{ runner.temp }}/consumer/blog/tests/Browser/Screenshots

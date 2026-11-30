@@ -1,0 +1,64 @@
+{
+    "name": "offline-agency/filament-mongodb",
+    "description": "Filament 5 panels on MongoDB: native Eloquent path for mongodb/laravel-mongodb models and an opt-in, per-Resource bridge to laravel-mongo-auto-sync.",
+    "type": "library",
+    "license": "MIT",
+    "keywords": ["laravel", "filament", "mongodb", "eloquent", "auto-sync"],
+    "authors": [
+        {
+            "name": "Offline Agency",
+            "email": "info@offlineagency.it"
+        }
+    ],
+    "require": {
+        "php": "^8.2",
+        "ext-mongodb": "*",
+        "filament/filament": "^5.0",
+        "illuminate/contracts": "^11.28|^12.0|^13.0",
+        "mongodb/laravel-mongodb": "^5.4"
+    },
+    "require-dev": {
+        "larastan/larastan": "^3.0",
+        "laravel/pint": "^1.18",
+        "offline-agency/laravel-mongo-auto-sync": "dev-develop",
+        "orchestra/testbench": "^9.0|^10.0|^11.0",
+        "pestphp/pest": "^3.7|^4.0",
+        "pestphp/pest-plugin-laravel": "^3.0|^4.0",
+        "pestphp/pest-plugin-livewire": "^3.0|^4.0"
+    },
+    "suggest": {
+        "offline-agency/laravel-mongo-auto-sync": "Required (dev-develop) for Resources that opt into synchronised writes (SyncsWithMongoAutoSync)."
+    },
+    "autoload": {
+        "psr-4": {
+            "OfflineAgency\\FilamentMongoDB\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "OfflineAgency\\FilamentMongoDB\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "lint": "pint",
+        "lint:check": "pint --test",
+        "stan": "phpstan analyse --memory-limit=1G",
+        "test": "pest",
+        "test:coverage": "pest --coverage --min=100 --coverage-clover=build/coverage/clover.xml"
+    },
+    "config": {
+        "sort-packages": true,
+        "allow-plugins": {
+            "pestphp/pest-plugin": true
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "OfflineAgency\\FilamentMongoDB\\FilamentMongoDBServiceProvider"
+            ]
+        }
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}

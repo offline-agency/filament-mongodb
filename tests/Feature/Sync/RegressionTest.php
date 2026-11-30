@@ -1,0 +1,72 @@
+<?php
+
+use Filament\Actions\Action;
+use Filament\Tables\Columns\TextInputColumn;
+use OfflineAgency\FilamentMongoDB\AutoSync\Guards;
+use OfflineAgency\FilamentMongoDB\AutoSync\MongoAutoSyncDriver;
+use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Article;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Category;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\CreateArticle;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\CategoryResource;
+
+use function Pest\Livewire\livewire;
+
+beforeEach(function () {
+    editor();
+    $this->news = Category::query()->create(['name' => 'News', 'slug' => 'news']);
+    foreach (['Target', 'Bystander'] as $title) {
+        livewire(CreateArticle::class)->fillForm(['title' => $title, 'status' => 'draft', 'categories' => [(string) $this->news->getKey()]])->call('create');
+    }
+    $this->target = Article::query()->where('title', 'Target')->sole();
+    $this->bystander = Article::query()->where('title', 'Bystander')->sole();
+});
+
+/*
+ * Upstream defect at the tested SHA: Auto Sync's EmbedsOneOrMany::match() marks the eager-loaded parent as an
+ * embedded child, so its delete() becomes a $pull on every document of the collection. Filament eager loads the
+ * relationship of a column such as categories.name (table records, bulk selections).
+ */
+it('documents the upstream eager-loading defect the bridge works around', function () {
+    $loaded = Article::query()->with('categories')->whereKey($this->target->getKey())->first();
+
+    expect($loaded->getParentRelation())->not->toBeNull()
+        ->and($loaded->delete())->toBeTrue()
+        ->and(rawDocument('articles', $this->target->getKey()))->not->toBeNull(); // nothing was deleted
+});
+
+it('deletes and updates the stored record even when Filament eager loaded an embedded relationship', function () {
+    $driver = MongoAutoSyncDriver::forResource(ArticleResource::class);
+
+    $loaded = Article::query()->with('categories')->whereKey($this->target->getKey())->first();
+    $updated = $driver->update($loaded, ['title' => 'Renamed']);
+    expect($updated->getParentRelation())->toBeNull()
+        ->and(rawDocument('articles', $this->target->getKey())['title'])->toBe('Renamed');
+
+    $loaded = Article::query()->with('categories')->whereKey($this->target->getKey())->first();
+    expect($driver->delete($loaded))->toBeTrue()
+        ->and(rawDocument('articles', $this->target->getKey()))->toBeNull()
+        ->and(rawDocument('articles', $this->bystander->getKey())['categories'][0]['name'])->toBe('News')
+        ->and(array_column(rawDocument('categories', $this->news->getKey())['articles'], 'title'))->toBe(['Bystander']);
+});
+
+it('refuses to create a record through a parent relationship', function () {
+    expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->create(['title' => 'Child'], null, $this->target))
+        ->toThrow(AutoSyncConfigurationException::class, 'nested resource');
+
+    expect(Article::query()->count())->toBe(2);
+});
+
+it('lets an action without a record or model through the guard', function () {
+    expect(Guards::refuseIfSynchronised(Action::make('noop')))->toBeNull();
+});
+
+it('resolves the Resource of a model from the current panel outside a Resource page', function () {
+    expect(MongoAutoSyncDriver::resourceFor(null, Article::class))->toBe(ArticleResource::class)
+        ->and(MongoAutoSyncDriver::resourceFor(null, new Category))->toBe(CategoryResource::class);
+});
+
+it('lets a column without a record through the guard', function () {
+    expect(Guards::refuseColumnIfSynchronised(TextInputColumn::make('status')))->toBeNull();
+});

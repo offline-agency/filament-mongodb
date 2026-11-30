@@ -1,0 +1,199 @@
+<?php
+
+/*
+ * Opt-in per panel and per Resource, isolation in a mixed panel, and the refusals that protect a synchronised
+ * Resource from the Filament entry points that would bypass Auto Sync. Every refusal is checked to happen
+ * before any write.
+ */
+
+use Filament\Actions\Testing\TestAction;
+use Filament\Facades\Filament;
+use Illuminate\Support\Facades\Event;
+use OfflineAgency\FilamentMongoDB\AutoSync\MongoAutoSyncDriver;
+use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
+use OfflineAgency\FilamentMongoDB\FilamentMongoDBPlugin;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Article;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Category;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Comment;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Gadget;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Post;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\CreateArticle;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\GadgetResource\Pages\CreateGadget;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\GuardedArticleResource\Pages\EditGuardedArticle;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\GuardedArticleResource\Pages\ListGuardedArticles;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\GuardedSimpleArticleResource\Pages\ManageGuardedSimpleArticles;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\NativeArticleResource\Pages\CreateNativeArticle;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\NativeArticleResource\Pages\EditNativeArticle;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\NativeArticleResource\Pages\ListNativeArticles;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\PostResource;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\PostResource\Pages\CreatePost;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\PostResource\Pages\ListPosts;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\RelationFormArticleResource\Pages\CreateRelationFormArticle;
+
+use function Pest\Livewire\livewire;
+
+beforeEach(function () {
+    editor();
+    $this->syncEvents = [];
+    foreach (['storeWithSync', 'updateWithSync', 'destroyWithSync'] as $event) {
+        Event::listen("eloquent.{$event}: ".Article::class, function () use ($event) {
+            $this->syncEvents[] = $event;
+        });
+    }
+    $this->news = Category::query()->create(['name' => 'News', 'slug' => 'news']);
+});
+
+it('keeps an MDModel Resource that does not opt in on the native path, in the same panel', function () {
+    livewire(CreateNativeArticle::class)
+        ->fillForm(['title' => 'Native', 'status' => 'draft'])
+        ->call('create')
+        ->assertHasNoFormErrors();
+    $article = Article::query()->sole();
+
+    livewire(EditNativeArticle::class, ['record' => (string) $article->getKey()])
+        ->fillForm(['title' => 'Native 2'])
+        ->call('save')
+        ->assertHasNoFormErrors();
+    expect(rawDocument('articles', $article->getKey())['title'])->toBe('Native 2');
+
+    $other = Article::query()->create(['title' => 'Other', 'status' => 'draft']);
+    livewire(EditNativeArticle::class, ['record' => (string) $article->getKey()])->callAction('delete');
+    livewire(ListNativeArticles::class)
+        ->selectTableRecords([$other->getKey()])
+        ->callAction(TestAction::make('delete')->table()->bulk())
+        ->assertNotified();
+
+    expect(Article::query()->count())->toBe(0)
+        ->and($this->syncEvents)->toBe([]);
+});
+
+it('reports a native bulk deletion refused by the model as a failure', function () {
+    $article = Article::query()->create(['title' => 'Stays', 'status' => 'draft']);
+    Article::deleting(fn () => false);
+
+    livewire(ListNativeArticles::class)
+        ->selectTableRecords([$article->getKey()])
+        ->callAction(TestAction::make('delete')->table()->bulk())
+        ->assertNotified(__('filament-actions::delete.multiple.notifications.deleted_none.title', ['count' => 1, 'total' => 1]));
+
+    expect(Article::query()->count())->toBe(1);
+});
+
+it('keeps two Resources of the same panel isolated: one synchronised, one native', function () {
+    livewire(CreatePost::class)->fillForm(['title' => 'Plain', 'status' => 'draft'])->call('create')->assertHasNoFormErrors();
+    livewire(CreateArticle::class)
+        ->fillForm(['title' => 'Synced', 'status' => 'draft', 'categories' => [(string) $this->news->getKey()]])
+        ->call('create')
+        ->assertHasNoFormErrors();
+
+    expect(rawDocument('posts', Post::query()->sole()->getKey()))->not->toHaveKey('categories')
+        ->and($this->syncEvents)->toBe(['storeWithSync'])
+        ->and(count(rawDocument('categories', $this->news->getKey())['articles']))->toBe(1);
+});
+
+it('refuses a synchronised Resource in a panel where Auto Sync is not enabled', function () {
+    usePanel('plain');
+
+    expect(fn () => livewire(CreateArticle::class)
+        ->fillForm(['title' => 'Refused', 'status' => 'draft'])
+        ->call('create'))
+        ->toThrow(AutoSyncConfigurationException::class, 'not enabled for the panel [plain]');
+
+    livewire(CreatePost::class)->fillForm(['title' => 'Allowed', 'status' => 'draft'])->call('create')->assertHasNoFormErrors();
+
+    expect(Article::query()->count())->toBe(0)->and(Post::query()->count())->toBe(1);
+});
+
+it('refuses a synchronised Resource whose model has no WithSync methods', function () {
+    expect(fn () => livewire(CreateGadget::class)->fillForm(['name' => 'Widget'])->call('create'))
+        ->toThrow(AutoSyncConfigurationException::class, 'does not extend OfflineAgency\MongoAutoSync\Http\Models\MDModel');
+
+    expect(Gadget::query()->count())->toBe(0);
+});
+
+it('refuses a form that saves an Auto Sync relationship through ->relationship()', function () {
+    expect(fn () => livewire(CreateRelationFormArticle::class)
+        ->fillForm(['title' => 'Double', 'comments' => [['body' => 'saved twice?']]])
+        ->call('create'))
+        ->toThrow(AutoSyncConfigurationException::class, 'uses ->relationship()');
+
+    expect(Article::query()->count())->toBe(0)
+        ->and(Comment::query()->count())->toBe(0);
+});
+
+it('refuses the native write actions on a synchronised Resource before they write', function (Closure $call) {
+    $article = Article::query()->create(['title' => 'Guarded', 'status' => 'draft']);
+
+    expect(fn () => $call($article))->toThrow(AutoSyncConfigurationException::class, 'without Auto Sync');
+
+    expect(Article::query()->count())->toBe(1)
+        ->and(rawDocument('articles', $article->getKey())['title'])->toBe('Guarded')
+        ->and($this->syncEvents)->toBe([]);
+})->with([
+    'table DeleteAction' => [fn (Article $article) => livewire(ListGuardedArticles::class)->callAction(TestAction::make('delete')->table($article))],
+    'DeleteBulkAction' => [fn (Article $article) => livewire(ListGuardedArticles::class)->selectTableRecords([$article->getKey()])->callAction(TestAction::make('delete')->table()->bulk())],
+    'ReplicateAction' => [fn (Article $article) => livewire(ListGuardedArticles::class)->callAction(TestAction::make('replicate')->table($article))],
+    'modal EditAction (simple resource)' => [fn (Article $article) => livewire(ManageGuardedSimpleArticles::class)->callAction(TestAction::make('edit')->table($article), ['title' => 'Changed', 'status' => 'draft'])],
+    'modal CreateAction (simple resource)' => [fn (Article $article) => livewire(ManageGuardedSimpleArticles::class)->callAction('create', ['title' => 'New', 'status' => 'draft'])],
+    'header DeleteAction' => [fn (Article $article) => livewire(EditGuardedArticle::class, ['record' => (string) $article->getKey()])->callAction('delete')],
+]);
+
+it('refuses a synchronised Resource whose create or edit page does not use the trait', function (string $url, string $trait) {
+    $this->withoutExceptionHandling();
+
+    expect(fn () => $this->get($url))->toThrow(AutoSyncConfigurationException::class, $trait);
+})->with([
+    'create page' => ['/broken/broken-articles', 'CreatesWithMongoAutoSync'],
+    'edit page' => ['/broken-edit/broken-edit-articles', 'EditsWithMongoAutoSync'],
+]);
+
+it('serves a panel whose synchronised Resources are correctly configured', function () {
+    $this->get('/admin/articles')->assertOk();
+    $this->get('/admin/posts')->assertOk();
+});
+
+it('explains how to install Auto Sync when it is missing', function () {
+    MongoAutoSyncDriver::$upstreamModel = 'Missing\\AutoSync\\MDModel';
+
+    try {
+        expect(MongoAutoSyncDriver::isInstalled())->toBeFalse()
+            ->and(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class))
+            ->toThrow(AutoSyncConfigurationException::class, 'composer require offline-agency/laravel-mongo-auto-sync:dev-develop')
+            ->and(fn () => FilamentMongoDBPlugin::make()->autoSync()->register(Filament::getPanel('admin')))
+            ->toThrow(AutoSyncConfigurationException::class, 'panel [admin]');
+
+        // the native path and a plugin without autoSync() do not need it
+        FilamentMongoDBPlugin::make()->register(Filament::getPanel('plain'));
+        expect(MongoAutoSyncDriver::forResource(PostResource::class))->toBeNull();
+    } finally {
+        MongoAutoSyncDriver::$upstreamModel = 'OfflineAgency\MongoAutoSync\Http\Models\MDModel';
+    }
+});
+
+it('reads the panel opt-in from the plugin', function () {
+    expect(FilamentMongoDBPlugin::enabledFor(null))->toBeFalse()
+        ->and(FilamentMongoDBPlugin::enabledFor(Filament::getPanel('plain')))->toBeFalse()
+        ->and(FilamentMongoDBPlugin::enabledFor(Filament::getPanel('admin')))->toBeTrue()
+        ->and(FilamentMongoDBPlugin::make()->getId())->toBe('filament-mongodb')
+        ->and(FilamentMongoDBPlugin::make()->autoSync()->autoSync(false)->isAutoSyncEnabled())->toBeFalse();
+});
+
+it('refuses an inline column edit of a synchronised record before saving it', function () {
+    $news = Category::query()->create(['name' => 'News', 'slug' => 'news']);
+    livewire(CreateArticle::class)->fillForm(['title' => 'Inline', 'status' => 'draft', 'categories' => [(string) $news->getKey()]])->call('create');
+    $article = Article::query()->sole();
+
+    expect(fn () => livewire(ListGuardedArticles::class)->call('updateTableColumnState', 'status', (string) $article->getKey(), 'published'))
+        ->toThrow(AutoSyncConfigurationException::class, 'TextInputColumn');
+
+    expect(rawDocument('articles', $article->getKey())['status'])->toBe('draft');
+});
+
+it('leaves inline column edits of native records to Filament', function () {
+    [$post] = seedRecords(Post::class, [['title' => 'Native', 'status' => 'draft']]);
+
+    livewire(ListPosts::class)->call('updateTableColumnState', 'status', (string) $post->getKey(), 'published');
+
+    expect(rawDocument('posts', $post->getKey())['status'])->toBe('published');
+});

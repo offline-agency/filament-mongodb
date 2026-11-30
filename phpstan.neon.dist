@@ -1,0 +1,10 @@
+includes:
+    - vendor/larastan/larastan/extension.neon
+
+parameters:
+    level: max
+    paths:
+        - src
+        # analysis-only classes that use the page traits, so that PHPStan analyses them (see the file)
+        - phpstan/TraitUsage.php
+    tmpDir: build/phpstan

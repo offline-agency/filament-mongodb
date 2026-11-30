@@ -1,0 +1,65 @@
+<?php
+
+/*
+ * Minimal GitHub REST API for the release tests (php -S router). State: the JSON file in FAKE_GITHUB_STATE.
+ * Implements exactly the endpoints scripts/release/release.php calls; nothing is ever published.
+ */
+
+$stateFile = getenv('FAKE_GITHUB_STATE');
+$state = is_file($stateFile) ? json_decode(file_get_contents($stateFile), true) : ['refs' => [], 'releases' => [], 'assets' => []];
+$method = $_SERVER['REQUEST_METHOD'];
+$path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
+$body = json_decode((string) file_get_contents('php://input'), true);
+
+$respond = function (int $status, mixed $data = null) use (&$state, $stateFile): bool {
+    file_put_contents($stateFile, json_encode($state));
+    http_response_code($status);
+    header('Content-Type: application/json');
+    echo json_encode($data);
+
+    return true;
+};
+
+if (($_SERVER['HTTP_AUTHORIZATION'] ?? '') !== 'Bearer test-token') {
+    return $respond(401, ['message' => 'Bad credentials']);
+}
+
+if ($method === 'GET' && preg_match('#^/repos/acme/pkg/git/matching-refs/tags/v$#', $path)) {
+    return $respond(200, array_values(array_map(fn ($tag, $sha) => ['ref' => "refs/tags/{$tag}", 'object' => ['sha' => $sha, 'type' => 'commit']], array_keys($state['refs']), $state['refs'])));
+}
+if ($method === 'POST' && $path === '/repos/acme/pkg/git/refs') {
+    $tag = substr($body['ref'], strlen('refs/tags/'));
+    if (getenv('FAKE_GITHUB_RACE') && ! isset($state['raced'])) {
+        [$raceTag, $raceSha] = explode('=', getenv('FAKE_GITHUB_RACE'));
+        $state['refs'][$raceTag] = $raceSha;
+        $state['raced'] = true;
+    }
+    if (isset($state['refs'][$tag])) {
+        return $respond(422, ['message' => 'Reference already exists']);
+    }
+    $state['refs'][$tag] = $body['sha'];
+
+    return $respond(201, ['ref' => $body['ref'], 'object' => ['sha' => $body['sha']]]);
+}
+if ($method === 'GET' && preg_match('#^/repos/acme/pkg/git/ref/tags/(.+)$#', $path, $m)) {
+    return isset($state['refs'][$m[1]]) ? $respond(200, ['object' => ['sha' => $state['refs'][$m[1]]]]) : $respond(404, ['message' => 'Not Found']);
+}
+if ($method === 'GET' && preg_match('#^/repos/acme/pkg/releases/tags/(.+)$#', $path, $m)) {
+    return isset($state['releases'][$m[1]]) ? $respond(200, $state['releases'][$m[1]]) : $respond(404, ['message' => 'Not Found']);
+}
+if ($method === 'POST' && $path === '/repos/acme/pkg/releases') {
+    if (isset($state['releases'][$body['tag_name']])) {
+        return $respond(422, ['message' => 'Validation Failed', 'errors' => [['code' => 'already_exists']]]);
+    }
+    $host = $_SERVER['HTTP_HOST'];
+    $state['releases'][$body['tag_name']] = ['tag_name' => $body['tag_name'], 'body' => $body['body'], 'upload_url' => "http://{$host}/uploads/{$body['tag_name']}/assets{?name,label}"];
+
+    return $respond(201, $state['releases'][$body['tag_name']]);
+}
+if ($method === 'POST' && preg_match('#^/uploads/(.+)/assets$#', $path, $m)) {
+    $state['assets'][$m[1]][$_GET['name']] = file_get_contents('php://input');
+
+    return $respond(201, ['name' => $_GET['name']]);
+}
+
+return $respond(404, ['message' => "No fake for {$method} {$path}"]);

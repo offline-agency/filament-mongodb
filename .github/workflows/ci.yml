@@ -1,0 +1,171 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # the release workflow runs this exact pipeline on the merge commit before publishing
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to test
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  REF: ${{ inputs.ref || github.sha }}
+
+jobs:
+  quality:
+    name: Composer, Pint, Larastan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.REF }}
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: mongodb
+          coverage: none
+      - run: composer validate --strict
+      - run: composer install --no-interaction --no-progress --prefer-dist
+      - run: vendor/bin/pint --test
+      - run: vendor/bin/phpstan analyse --memory-limit=1G --no-progress
+
+  tests:
+    name: Pest · PHP ${{ matrix.php }} · Laravel ${{ matrix.laravel }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Auto Sync (dev-develop) requires PHP ^8.4 and Laravel ^12.69 | ^13.30
+        php: ['8.4', '8.5']
+        laravel: ['12', '13']
+        include:
+          - laravel: '12'
+            testbench: '^10.0'
+          - laravel: '13'
+            testbench: '^11.0'
+    services:
+      mongodb:
+        image: mongo:8.0
+        ports: ['27017:27017']
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ ping: 1 }).ok'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.REF }}
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: mongodb
+          coverage: none
+      - name: Resolve Laravel ${{ matrix.laravel }}
+        run: composer update --no-interaction --no-progress --prefer-dist -W "laravel/framework:^${{ matrix.laravel }}.0" "orchestra/testbench:${{ matrix.testbench }}"
+      - name: Resolved versions
+        run: composer show laravel/framework filament/filament livewire/livewire mongodb/laravel-mongodb offline-agency/laravel-mongo-auto-sync | grep -E '^(name|versions|source)'
+      - run: vendor/bin/pest
+        env:
+          MONGODB_URI: mongodb://127.0.0.1:27017
+
+  coverage:
+    name: Coverage (100% of src, exact counters)
+    runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongo:8.0
+        ports: ['27017:27017']
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ ping: 1 }).ok'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.REF }}
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: mongodb
+          coverage: pcov
+      - run: composer install --no-interaction --no-progress --prefer-dist
+      - run: vendor/bin/pest --coverage --coverage-clover=build/coverage/clover.xml
+        env:
+          MONGODB_URI: mongodb://127.0.0.1:27017
+      - run: php scripts/verify-coverage.php build/coverage/clover.xml src
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clover
+          path: build/coverage/clover.xml
+
+  standard-consumer:
+    name: Consumer without Auto Sync
+    runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongo:8.0
+        ports: ['27017:27017']
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ ping: 1 }).ok'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.REF }}
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: mongodb
+          coverage: none
+      - run: scripts/consumer-standard.sh "$RUNNER_TEMP/standard"
+        env:
+          MONGODB_URI: mongodb://127.0.0.1:27017
+
+  blog-consumer:
+    name: Blog consumer · Telescope ${{ matrix.profile }}
+    uses: ./.github/workflows/blog-consumer.yml
+    with:
+      ref: ${{ inputs.ref || github.sha }}
+      profile: ${{ matrix.profile }}
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [recording, disabled, absent]
+
+  release-tooling:
+    name: Workflows and release scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.REF }}
+      - name: actionlint
+        run: |
+          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.8/scripts/download-actionlint.bash) 1.7.8
+          ./actionlint -color
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: mongodb
+          coverage: none
+      - run: composer install --no-interaction --no-progress --prefer-dist
+      - run: vendor/bin/pest --testsuite=Release
+
+  # the single required check: fails unless every job above succeeded
+  ci-ok:
+    name: CI passed
+    if: always()
+    needs: [quality, tests, coverage, standard-consumer, blog-consumer, release-tooling]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every required job succeeded
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          echo "$RESULTS"
+          jq -e 'all(. == "success")' <<< "$RESULTS"

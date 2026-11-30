@@ -1,0 +1,19 @@
+name: Auto Sync compatibility
+
+# Weekly and on demand: the blog consumer with Auto Sync updated to the current develop. Read-only, no release.
+on:
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  develop:
+    name: Auto Sync develop
+    uses: ./.github/workflows/blog-consumer.yml
+    with:
+      ref: ${{ github.sha }}
+      profile: disabled
+      auto-sync-update: true

@@ -1,0 +1,67 @@
+name: Release
+
+# A merged pull request into main becomes vMAJOR.MINOR.PATCH (see README, "Releases").
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+# No workflow-level `concurrency`: it would cancel queued runs. Concurrent releases are serialised by the atomic
+# tag creation in scripts/release/release.php.
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      bump: ${{ steps.plan.outputs.bump }}
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          coverage: none
+      - id: plan
+        run: php scripts/release/release.php plan --event "$GITHUB_EVENT_PATH" | tee -a "$GITHUB_OUTPUT"
+
+  ci:
+    name: CI on the merge commit
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.plan.outputs.sha }}
+
+  publish:
+    name: Tag and release
+    needs: [plan, ci]
+    if: needs.plan.outputs.release == 'true' && needs.ci.result == 'success'
+    runs-on: ubuntu-latest
+    # the only job allowed to write; a pull request from a fork gets a read-only token here (see README)
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          coverage: none
+      - name: Manifest and notes (pull request fields are read from the event file, as data)
+        run: |
+          php scripts/release/release.php manifest --lock composer.lock --out "$RUNNER_TEMP/manifest.json"
+          php scripts/release/release.php notes --event "$GITHUB_EVENT_PATH" --manifest "$RUNNER_TEMP/manifest.json" --out "$RUNNER_TEMP/notes.md"
+      - name: Publish
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          BUMP: ${{ needs.plan.outputs.bump }}
+        run: php scripts/release/release.php publish --sha "$SHA" --bump "$BUMP" --notes "$RUNNER_TEMP/notes.md" --asset "$RUNNER_TEMP/manifest.json" | tee -a "$GITHUB_STEP_SUMMARY"
