@@ -213,6 +213,10 @@ The traits override only `handleRecordCreation()` and `handleRecordUpdate()`. Th
   3. Only if that succeeds, it calls `destroyWithSync()`, which removes the copies and the children. Its own `delete()` then finds the record gone.
 
   A vetoing or throwing `deleting` listener leaves the record, its copies and its children untouched. Filament reports a failure, or shows the exception.
+
+  A `deleted` listener that throws after the record was deleted does not stop the cleanup: the copies and children are removed, then the exception is rethrown. A soft-deleted record (`SoftDeletes`) is deleted once.
+
+  Soft deletes are covered only by this deletion test. Restore and force-delete actions are refused on synchronised Resources.
 - **Tenancy.**
   - With a `BelongsTo` ownership, Filament's own `creating` observer keeps it and the tenant scope applies to the edit and delete lookups.
   - Any other ownership (for example `BelongsToMany`) is refused before the first write.

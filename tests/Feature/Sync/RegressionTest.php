@@ -11,6 +11,7 @@ use OfflineAgency\FilamentMongoDB\AutoSync\RelationshipPayload;
 use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Article;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Category;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\TrashableArticle;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\CreateArticle;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\CategoryResource;
@@ -69,6 +70,31 @@ it('validates the onParentDelete policies before deleting anything', function ()
 
     expect(rawDocument('articles', $this->target->getKey()))->not->toBeNull()
         ->and(array_column(rawDocument('categories', $this->news->getKey())['articles'], 'title'))->toContain('Target');
+});
+
+it('finishes the cleanup when a deleted listener fails after the record was deleted', function () {
+    Article::deleted(fn () => throw new RuntimeException('deleted listener failed'));
+    $record = Article::query()->find($this->target->getKey());
+
+    expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->delete($record))
+        ->toThrow(RuntimeException::class, 'deleted listener failed');
+
+    // the record is gone, as with a direct destroyWithSync(): so are its inverse copies
+    expect(rawDocument('articles', $this->target->getKey()))->toBeNull()
+        ->and(array_column(rawDocument('categories', $this->news->getKey())['articles'], 'title'))->toBe(['Bystander']);
+});
+
+it('soft deletes a record once and removes its inverse copies', function () {
+    $events = 0;
+    TrashableArticle::deleted(function () use (&$events) {
+        $events++;
+    });
+    $record = TrashableArticle::query()->find($this->target->getKey());
+
+    expect(MongoAutoSyncDriver::forResource(ArticleResource::class)->delete($record))->toBeTrue()
+        ->and($events)->toBe(1)
+        ->and(rawDocument('articles', $this->target->getKey())['deleted_at'] ?? null)->not->toBeNull()
+        ->and(array_column(rawDocument('categories', $this->news->getKey())['articles'], 'title'))->toBe(['Bystander']);
 });
 
 it('refuses to create a record through a parent relationship', function () {

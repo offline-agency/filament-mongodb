@@ -14,6 +14,7 @@ use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
 use OfflineAgency\FilamentMongoDB\FilamentMongoDBPlugin;
 use OfflineAgency\MongoAutoSync\Helpers\SyncHelper;
 use OfflineAgency\MongoAutoSync\Http\Models\MDModel;
+use Throwable;
 
 /**
  * The write boundary of a synchronised Resource: Filament has validated, authorised and transformed the data;
@@ -150,10 +151,12 @@ final class MongoAutoSyncDriver
     /**
      * destroyWithSync() removes the target copies and the referenced children before delete(), and ignores a
      * deletion that a `deleting` listener vetoes. The record's own delete() therefore runs first, as
-     * destroyWithSync() would run it (target sync enabled, same observer jobs): a veto or a failing listener
-     * leaves the record, its copies and its children untouched and is reported to Filament (false, or the
-     * exception). destroyWithSync() then removes the copies and the children; its own delete() finds the record
-     * gone and does nothing.
+     * destroyWithSync() would run it (target sync enabled, same events and observer jobs):
+     * - a veto, or a failure before the record is deleted, leaves the record, its copies and its children
+     *   untouched and is reported to Filament (false, or the exception);
+     * - once the record is deleted, destroyWithSync() removes the copies and the children, also when a `deleted`
+     *   listener then fails (the exception is rethrown after the cleanup), and without deleting the record a
+     *   second time (a soft-deleted instance stays marked as existing).
      */
     public function delete(MDModel $record): bool
     {
@@ -164,13 +167,35 @@ final class MongoAutoSyncDriver
             SyncHelper::deletesReferencedChildren($relation);
         }
 
-        if ($record->delete() !== true) {
-            return false;
+        try {
+            $deleted = $record->delete() === true;
+        } catch (Throwable $exception) {
+            if (! self::isStored($record)) {
+                self::cleanUp($record);
+            }
+
+            throw $exception;
         }
 
-        $record->destroyWithSync();
+        if ($deleted) {
+            self::cleanUp($record);
+        }
 
-        return true;
+        return $deleted;
+    }
+
+    private static function isStored(MDModel $record): bool
+    {
+        $stored = $record->newQueryWithoutScopes()->find($record->getKey());
+
+        return $stored instanceof MDModel && ! (method_exists($stored, 'trashed') && $stored->trashed());
+    }
+
+    private static function cleanUp(MDModel $record): void
+    {
+        // destroyWithSync()'s own delete() then returns without writing or firing events
+        $record->exists = false;
+        $record->destroyWithSync();
     }
 
     /**
