@@ -107,9 +107,11 @@ final class Guards
     private static function refuseColumnUpdate(HasTable $component, array $params): void
     {
         [$name, $key] = $params + [null, null];
-        if (! is_string($name) || ! is_string($key)) {
+        // updateTableColumnState(string $column, string $record): PHP coerces any scalar to a string
+        if (! is_scalar($name) || ! is_scalar($key)) {
             return;
         }
+        [$name, $key] = [(string) $name, (string) $key];
 
         $column = $component->getTable()->getColumn($name);
         $record = $component->getTableRecord($key);

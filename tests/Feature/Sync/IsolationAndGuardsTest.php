@@ -231,8 +231,10 @@ it('leaves malformed or unresolvable calls to Filament', function () {
     livewire(ListGuardedArticles::class)->call('mountAction', '')->assertSet('mountedActions', []);
     // a name that is not a string never reaches the guard; Filament's own signature rejects it
     expect(fn () => livewire(ListGuardedArticles::class)->call('mountAction', ['delete']))->toThrow(TypeError::class);
-    // a record key that is not a string: Filament coerces it and finds no record
+    // a scalar record key is coerced to a string, as Filament's signature does; this one matches no record
     livewire(ListGuardedArticles::class)->call('updateTableColumnState', 'status', 404, 'published');
+    // a key that is not a scalar never reaches the guard; Filament's own signature rejects it
+    expect(fn () => livewire(ListGuardedArticles::class)->call('updateTableColumnState', 'status', ['404'], 'published'))->toThrow(TypeError::class);
 
     expect(rawDocument('articles', $article->getKey()))->toMatchArray(['title' => 'Untouched', 'status' => 'draft']);
 });
@@ -361,5 +363,33 @@ describe('association actions of a relation manager', function () {
         livewire(PostsRelationManager::class, $this->page)->selectTableRecords([$kept->getKey()])->callAction(TestAction::make('dissociateQuery')->table()->bulk())->assertNotified();
         expect(rawDocument('posts', $kept->getKey())['author_id'])->toBeNull()
             ->and(rawDocument('posts', $other->getKey())['author_id'])->toBe((string) $this->other->getKey());
+    });
+});
+
+describe('inline edits of numeric record keys', function () {
+    it('refuses a synchronised record whatever the scalar form of its key', function (mixed $key) {
+        Article::query()->create(['id' => '123', 'title' => 'Numeric', 'status' => 'draft']);
+        Article::query()->create(['id' => '0123', 'title' => 'Leading zero', 'status' => 'draft']);
+        $this->syncEvents = [];
+
+        expect(fn () => livewire(ListGuardedArticles::class)->call('updateTableColumnState', 'status', $key, 'published'))
+            ->toThrow(AutoSyncConfigurationException::class, 'TextInputColumn');
+
+        expect(rawDocument('articles', '123')['status'])->toBe('draft')
+            ->and(rawDocument('articles', '0123')['status'])->toBe('draft')
+            ->and($this->syncEvents)->toBe([]);
+    })->with(['integer' => 123, 'string' => '123', 'float' => 123.0]);
+
+    it('leaves native records editable and keeps distinct string keys distinct', function () {
+        Post::query()->create(['id' => '123', 'title' => 'Numeric', 'status' => 'draft']);
+        Post::query()->create(['id' => '0123', 'title' => 'Leading zero', 'status' => 'draft']);
+
+        livewire(ListPosts::class)->call('updateTableColumnState', 'status', 123, 'published');
+        expect(rawDocument('posts', '123')['status'])->toBe('published')
+            ->and(rawDocument('posts', '0123')['status'])->toBe('draft');
+
+        livewire(ListPosts::class)->call('updateTableColumnState', 'status', '0123', 'archived');
+        expect(rawDocument('posts', '0123')['status'])->toBe('archived')
+            ->and(rawDocument('posts', '123')['status'])->toBe('published');
     });
 });
