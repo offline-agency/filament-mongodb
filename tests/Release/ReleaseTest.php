@@ -1,8 +1,8 @@
 <?php
 
 /*
- * The release script against temporary git repositories (no network, nothing published) and against a local fake
- * of the GitHub REST API for the HTTP adapter.
+ * The release script against temporary git histories with real merge commits (no network, nothing published) and
+ * against a local fake of the GitHub REST API for the HTTP adapter.
  */
 
 const RELEASE_SCRIPT = __DIR__.'/../../scripts/release/release.php';
@@ -32,30 +32,6 @@ function runGit(string $dir, string ...$args): string
     return trim($out);
 }
 
-/**
- * A work repository with a few commits and its bare "origin" standing in for GitHub.
- *
- * @return array{remote: string, commits: list<string>}
- */
-function tempRepository(int $commits = 4): array
-{
-    $root = sys_get_temp_dir().'/release-test-'.bin2hex(random_bytes(4));
-    mkdir("{$root}/work", recursive: true);
-    runGit("{$root}/work", 'init', '-q', '-b', 'main');
-    runGit("{$root}/work", 'config', 'user.email', 'ci@example.test');
-    runGit("{$root}/work", 'config', 'user.name', 'CI');
-    $shas = [];
-    for ($i = 1; $i <= $commits; $i++) {
-        file_put_contents("{$root}/work/file.txt", (string) $i);
-        runGit("{$root}/work", 'add', '.');
-        runGit("{$root}/work", 'commit', '-q', '-m', "commit {$i}");
-        $shas[] = runGit("{$root}/work", 'rev-parse', 'HEAD');
-    }
-    runGit($root, 'clone', '-q', '--bare', "{$root}/work", "{$root}/origin.git");
-
-    return ['remote' => "{$root}/origin.git", 'commits' => $shas];
-}
-
 function prEvent(array $pullRequest, string $action = 'closed'): string
 {
     $file = tempnam(sys_get_temp_dir(), 'event');
@@ -65,31 +41,6 @@ function prEvent(array $pullRequest, string $action = 'closed'): string
     ]]));
 
     return $file;
-}
-
-function notesFile(string $text = "notes\n"): string
-{
-    $file = tempnam(sys_get_temp_dir(), 'notes');
-    file_put_contents($file, $text);
-
-    return $file;
-}
-
-function publishTo(array $repo, string $sha, string $bump = 'patch', array $env = []): array
-{
-    return runRelease(['publish', '--sha', $sha, '--bump', $bump, '--notes', notesFile()], ['RELEASE_GIT_REMOTE' => $repo['remote']] + $env);
-}
-
-function remoteTags(array $repo): array
-{
-    $out = runGit(dirname($repo['remote']), '--git-dir', $repo['remote'], 'for-each-ref', '--format=%(refname:strip=2)=%(objectname)', 'refs/tags');
-
-    return $out === '' ? [] : array_column(array_map(fn ($l) => explode('=', $l), explode("\n", $out)), 1, 0);
-}
-
-function remoteReleases(array $repo): array
-{
-    return array_map(fn ($f) => basename($f, '.json'), glob($repo['remote'].'.releases/*.json') ?: []);
 }
 
 describe('plan', function () {
@@ -126,123 +77,358 @@ describe('plan', function () {
     });
 });
 
-describe('versions', function () {
-    it('allocates v0.1.0 first, then bumps the highest version tag', function () {
-        $repo = tempRepository();
-        [$c1, $c2, $c3, $c4] = $repo['commits'];
+/**
+ * A temporary history: main with v0.1.0 released on its initial commit (the published anchor of this repository),
+ * a work clone to merge pull requests in, and the bare "origin" standing in for GitHub.
+ *
+ * @return array{root: string, work: string, remote: string, base: string}
+ */
+function releaseHistory(bool $anchor = true): array
+{
+    $root = sys_get_temp_dir().'/release-test-'.bin2hex(random_bytes(4));
+    mkdir("{$root}/work", recursive: true);
+    $work = "{$root}/work";
+    runGit($work, 'init', '-q', '-b', 'main');
+    runGit($work, 'config', 'user.email', 'ci@example.test');
+    runGit($work, 'config', 'user.name', 'CI');
+    file_put_contents("{$work}/composer.lock", lockFor('initial'));
+    runGit($work, 'add', '-f', '.');
+    runGit($work, 'commit', '-q', '-m', 'initial');
+    $base = runGit($work, 'rev-parse', 'HEAD');
+    runGit($root, 'clone', '-q', '--bare', $work, "{$root}/origin.git");
+    runGit($work, 'remote', 'add', 'origin', "{$root}/origin.git");
+    $repo = ['root' => $root, 'work' => $work, 'remote' => "{$root}/origin.git", 'base' => $base];
 
-        expect(publishTo($repo, $c1, 'major')[1])->toBe("tag=v0.1.0\n") // the first release is always v0.1.0
-            ->and(publishTo($repo, $c2, 'patch')[1])->toBe("tag=v0.1.1\n")
-            ->and(publishTo($repo, $c3, 'minor')[1])->toBe("tag=v0.2.0\n")
-            ->and(publishTo($repo, $c4, 'major')[1])->toBe("tag=v1.0.0\n")
-            ->and(remoteTags($repo))->toBe(['v0.1.0' => $c1, 'v0.1.1' => $c2, 'v0.2.0' => $c3, 'v1.0.0' => $c4])
-            ->and(remoteReleases($repo))->toBe(['v0.1.0', 'v0.1.1', 'v0.2.0', 'v1.0.0']);
-    });
+    if ($anchor) {
+        runGit($root, '--git-dir', $repo['remote'], 'update-ref', 'refs/tags/v0.1.0', $base);
+        mkdir($repo['remote'].'.releases');
+        file_put_contents($repo['remote'].'.releases/v0.1.0.json', json_encode(['tag' => 'v0.1.0', 'notes' => 'initial', 'assets' => ['manifest.json' => '{}']]));
+    }
 
-    it('ignores tags that are not vMAJOR.MINOR.PATCH', function () {
-        $repo = tempRepository();
-        runGit(dirname($repo['remote']), '--git-dir', $repo['remote'], 'tag', 'v9.9', $repo['commits'][0]);
-        runGit(dirname($repo['remote']), '--git-dir', $repo['remote'], 'tag', 'v1.2.3-rc1', $repo['commits'][0]);
+    return $repo;
+}
 
-        expect(publishTo($repo, $repo['commits'][1])[1])->toBe("tag=v0.1.0\n");
-    });
+function lockFor(string $marker): string
+{
+    return (string) json_encode(['packages' => [], 'packages-dev' => [
+        ['name' => 'offline-agency/laravel-mongo-auto-sync', 'version' => 'dev-develop', 'source' => ['reference' => $marker]],
+    ]]);
+}
 
-    it('rejects an invalid sha', function () {
-        [$code, , $err] = publishTo(tempRepository(), 'main');
+/**
+ * A pull request: a branch with one commit, merged with a merge commit into $base (main by default) and pushed.
+ * The pull request is registered with its merge commit, as GitHub reports it.
+ *
+ * @param  list<string>  $labels
+ */
+function mergePullRequest(array $repo, int $number, array $labels = [], string $base = 'main', bool $merge = true): ?string
+{
+    $work = $repo['work'];
+    runGit($work, 'checkout', '-q', $base === 'main' ? 'main' : '-B', ...($base === 'main' ? [] : [$base, 'main']));
+    runGit($work, 'checkout', '-q', '-b', "pr-{$number}");
+    file_put_contents("{$work}/composer.lock", lockFor("pr-{$number}"));
+    file_put_contents("{$work}/pr-{$number}.txt", (string) $number);
+    runGit($work, 'add', '-f', '.');
+    runGit($work, 'commit', '-q', '-m', "work of #{$number}");
+    $head = runGit($work, 'rev-parse', 'HEAD');
+    runGit($work, 'checkout', '-q', $base);
 
-        expect($code)->toBe(1)->and($err)->toContain('Invalid commit sha');
-    });
-});
+    $sha = null;
+    if ($merge) {
+        runGit($work, 'merge', '-q', '--no-ff', '-m', "Merge pull request #{$number}", "pr-{$number}");
+        $sha = runGit($work, 'rev-parse', 'HEAD');
+    }
+    runGit($work, 'push', '-q', 'origin', $base, "pr-{$number}");
 
-describe('idempotency', function () {
-    it('reruns after only the tag was created: reuses the tag, never moves it, creates the release', function () {
-        $repo = tempRepository();
-        $sha = $repo['commits'][0];
+    $file = $repo['remote'].'.prs.json';
+    $prs = is_file($file) ? json_decode(file_get_contents($file), true) : [];
+    $prs[] = [
+        'number' => $number, 'title' => "Change {$number}", 'body' => "Body of #{$number}",
+        'labels' => array_map(fn (string $name) => ['name' => $name], $labels),
+        'base' => ['ref' => $base], 'merged' => $merge, 'merge_commit_sha' => $sha, 'head' => ['sha' => $head],
+    ];
+    file_put_contents($file, json_encode($prs));
 
-        [$code, , $err] = publishTo($repo, $sha, env: ['RELEASE_TEST_FAIL_RELEASE' => '1']);
-        expect($code)->toBe(1)->and($err)->toContain('Simulated failure')
-            ->and(remoteTags($repo))->toBe(['v0.1.0' => $sha])->and(remoteReleases($repo))->toBe([]);
+    return $sha;
+}
 
-        [$code, $out, $err] = publishTo($repo, $sha, 'major');
-        expect($code)->toBe(0)->and($out)->toBe("tag=v0.1.0\n")->and($err)->toContain('already points at')
-            ->and(remoteTags($repo))->toBe(['v0.1.0' => $sha])->and(remoteReleases($repo))->toBe(['v0.1.0']);
-    });
+function pushDirectly(array $repo, string $message): string
+{
+    file_put_contents($repo['work'].'/direct.txt', $message);
+    runGit($repo['work'], 'checkout', '-q', 'main');
+    runGit($repo['work'], 'add', '-f', '.');
+    runGit($repo['work'], 'commit', '-q', '-m', $message);
+    runGit($repo['work'], 'push', '-q', 'origin', 'main');
 
-    it('does nothing when the release is already present', function () {
-        $repo = tempRepository();
-        publishTo($repo, $repo['commits'][0]);
-        $before = file_get_contents($repo['remote'].'.releases/v0.1.0.json');
+    return runGit($repo['work'], 'rev-parse', 'HEAD');
+}
 
-        [$code, $out, $err] = publishTo($repo, $repo['commits'][0]);
-        expect($code)->toBe(0)->and($out)->toBe("tag=v0.1.0\n")->and($err)->toContain('already present: nothing to do')
-            ->and(file_get_contents($repo['remote'].'.releases/v0.1.0.json'))->toBe($before)
+function recordCi(array $repo, string $sha, string $result = 'success'): array
+{
+    return runRelease(['record', '--sha', $sha, '--result', $result], ['RELEASE_GIT_REMOTE' => $repo['remote']]);
+}
+
+/**
+ * @param  list<string>  $args
+ * @param  array<string, string>  $env
+ */
+function reconcile(array $repo, array $args = [], array $env = []): array
+{
+    return runRelease(['reconcile', '--history', $repo['remote'], '--main', 'main', ...$args], ['RELEASE_GIT_REMOTE' => $repo['remote']] + $env);
+}
+
+function remoteTags(array $repo): array
+{
+    $out = runGit(dirname($repo['remote']), '--git-dir', $repo['remote'], 'for-each-ref', '--sort=version:refname', '--format=%(refname:strip=2)=%(objectname)', 'refs/tags');
+
+    return $out === '' ? [] : array_column(array_map(fn ($l) => explode('=', $l), explode("\n", $out)), 1, 0);
+}
+
+/**
+ * @return array<string, array{notes: string, assets: array<string, string>}>
+ */
+function remoteReleases(array $repo): array
+{
+    $releases = [];
+    foreach (glob($repo['remote'].'.releases/*.json') ?: [] as $file) {
+        $releases[basename($file, '.json')] = json_decode(file_get_contents($file), true);
+    }
+    uksort($releases, 'version_compare');
+
+    return $releases;
+}
+
+function isAncestor(array $repo, string $ancestor, string $descendant): bool
+{
+    try {
+        runGit(dirname($repo['remote']), '--git-dir', $repo['remote'], 'merge-base', '--is-ancestor', $ancestor, $descendant);
+
+        return true;
+    } catch (RuntimeException) {
+        return false;
+    }
+}
+
+describe('releases in merge order', function () {
+    it('releases A, B, C in merge order although their CI finished C, B, A', function () {
+        $repo = releaseHistory();
+        $a = mergePullRequest($repo, 11, ['release:patch']);
+        $b = mergePullRequest($repo, 12, ['release:patch']);
+        $c = mergePullRequest($repo, 13, ['release:patch']);
+
+        recordCi($repo, $c);
+        [$code, $out, $err] = reconcile($repo);
+        expect($code)->toBe(0)->and($out)->toBe("blocked=#11 {$a}: CI on the merge commit has not reported yet. This and every later merge wait: re-run the release workflow of that pull request (or run it with workflow_dispatch and this sha) once CI succeeds.\n")
+            ->and($err)->toContain('::warning::Release waiting: #11')
+            ->and(remoteTags($repo))->toBe(['v0.1.0' => $repo['base']]);
+
+        recordCi($repo, $b);
+        expect(reconcile($repo)[1])->toStartWith("blocked=#11 {$a}")
             ->and(remoteTags($repo))->toHaveCount(1);
+
+        recordCi($repo, $a);
+        [$code, $out] = reconcile($repo);
+        expect($code)->toBe(0)->and($out)->toBe("v0.1.1={$a} #11\nv0.1.2={$b} #12\nv0.1.3={$c} #13\n")
+            ->and(remoteTags($repo))->toBe(['v0.1.0' => $repo['base'], 'v0.1.1' => $a, 'v0.1.2' => $b, 'v0.1.3' => $c])
+            ->and(isAncestor($repo, $repo['base'], $a) && isAncestor($repo, $a, $b) && isAncestor($repo, $b, $c))->toBeTrue();
+
+        $releases = remoteReleases($repo);
+        expect(array_keys($releases))->toBe(['v0.1.0', 'v0.1.1', 'v0.1.2', 'v0.1.3']);
+        foreach (['v0.1.1' => 11, 'v0.1.2' => 12, 'v0.1.3' => 13] as $tag => $number) {
+            // one release per merge, its notes and the manifest of the lock at that exact merge commit
+            expect($releases[$tag]['notes'])->toStartWith("## Change {$number} (#{$number})")
+                ->and($releases[$tag]['notes'])->toContain("`dev-develop#pr-{$number}`")
+                ->and(json_decode($releases[$tag]['assets']['manifest.json'], true)['auto_sync_ref'])->toBe("dev-develop#pr-{$number}");
+        }
+    });
+
+    it('waits at a failed merge, says why, and resumes in order once its CI passes', function () {
+        $repo = releaseHistory();
+        $a = mergePullRequest($repo, 21);
+        $b = mergePullRequest($repo, 22);
+        $c = mergePullRequest($repo, 23);
+        recordCi($repo, $a);
+        recordCi($repo, $b, 'failure');
+        recordCi($repo, $c);
+
+        [, $out] = reconcile($repo);
+        expect($out)->toBe("v0.1.1={$a} #21\nblocked=#22 {$b}: CI on the merge commit is failure. This and every later merge wait: re-run the release workflow of that pull request (or run it with workflow_dispatch and this sha) once CI succeeds.\n")
+            ->and(array_keys(remoteTags($repo)))->toBe(['v0.1.0', 'v0.1.1']);
+
+        recordCi($repo, $b, 'cancelled');
+        expect(reconcile($repo)[1])->toContain("blocked=#22 {$b}: CI on the merge commit is failure");
+
+        recordCi($repo, $b); // the re-run passed
+        expect(reconcile($repo)[1])->toBe("v0.1.2={$b} #22\nv0.1.3={$c} #23\n")
+            ->and(remoteTags($repo))->toBe(['v0.1.0' => $repo['base'], 'v0.1.1' => $a, 'v0.1.2' => $b, 'v0.1.3' => $c]);
+    });
+
+    it('applies each pull request label in turn and waits at conflicting labels', function () {
+        $repo = releaseHistory();
+        $a = mergePullRequest($repo, 31, ['release:minor']);
+        $b = mergePullRequest($repo, 32);
+        $c = mergePullRequest($repo, 33, ['release:major', 'docs']);
+        $d = mergePullRequest($repo, 34, ['release:minor', 'release:patch']);
+        foreach ([$a, $b, $c, $d] as $sha) {
+            recordCi($repo, $sha);
+        }
+
+        [, $out] = reconcile($repo);
+        expect($out)->toBe("v0.2.0={$a} #31\nv0.2.1={$b} #32\nv1.0.0={$c} #33\nblocked=#34 {$d}: Conflicting release labels (release:minor, release:patch): keep exactly one of release:major, release:minor, release:patch. Fix the labels, then re-run the release workflow.\n");
+    });
+
+    it('releases only merge commits of pull requests merged into main', function () {
+        $repo = releaseHistory();
+        $direct = pushDirectly($repo, 'direct push');
+        $a = mergePullRequest($repo, 41);
+        mergePullRequest($repo, 42, merge: false); // closed without merge
+        $develop = mergePullRequest($repo, 43, base: 'develop');
+        $b = mergePullRequest($repo, 44);
+        foreach ([$direct, $a, $develop, $b] as $sha) {
+            recordCi($repo, $sha);
+        }
+
+        [$code, $out, $err] = reconcile($repo);
+        expect($code)->toBe(0)->and($out)->toBe("v0.1.1={$a} #41\nv0.1.2={$b} #44\n")
+            ->and($err)->toContain("{$direct}: not the merge commit of a pull request merged into main, skipped")
+            ->and(remoteTags($repo))->not->toContain($develop);
+    });
+
+    it('starts at v0.1.0 when nothing was released yet', function () {
+        $repo = releaseHistory(anchor: false);
+        runGit(dirname($repo['remote']), '--git-dir', $repo['remote'], 'tag', 'v9.9', $repo['base']); // not a version tag
+        $a = mergePullRequest($repo, 51, ['release:major']);
+        recordCi($repo, $a);
+
+        expect(reconcile($repo)[1])->toBe("v0.1.0={$a} #51\n");
+    });
+
+    it('lists what it would release without writing', function () {
+        $repo = releaseHistory();
+        $a = mergePullRequest($repo, 61);
+        $b = mergePullRequest($repo, 62, ['release:minor']);
+        recordCi($repo, $a);
+        recordCi($repo, $b);
+
+        expect(reconcile($repo, ['--dry-run'])[1])->toBe("v0.1.1={$a} #61 (dry run)\nv0.2.0={$b} #62 (dry run)\n")
+            ->and(remoteTags($repo))->toHaveCount(1)
+            ->and(remoteReleases($repo))->toHaveCount(1);
+
+        reconcile($repo);
+        expect(reconcile($repo, ['--dry-run'])[1])->toBe('');
     });
 });
 
-describe('assets', function () {
-    it('uploads the manifest on a rerun when the first run created the release but failed the upload', function () {
-        $repo = tempRepository();
-        $sha = $repo['commits'][0];
-        $asset = tempnam(sys_get_temp_dir(), 'manifest');
-        file_put_contents($asset, '{"auto_sync_ref": "dev-develop#abc"}');
-        $run = fn (array $env = []) => runRelease(['publish', '--sha', $sha, '--bump', 'patch', '--notes', notesFile(), '--asset', $asset], ['RELEASE_GIT_REMOTE' => $repo['remote']] + $env);
+describe('reruns and duplicates', function () {
+    it('treats a duplicate delivery as a no-op', function () {
+        $repo = releaseHistory();
+        $a = mergePullRequest($repo, 71);
+        recordCi($repo, $a);
+        recordCi($repo, $a);
 
-        [$code, , $err] = $run(['RELEASE_TEST_FAIL_ASSET' => '1']);
-        expect($code)->toBe(1)->and($err)->toContain('Simulated failure while uploading');
-        $release = json_decode(file_get_contents($repo['remote'].'.releases/v0.1.0.json'), true);
-        expect($release['assets'])->toBe([]);
+        reconcile($repo);
+        $before = remoteReleases($repo);
+        [$code, $out, $err] = reconcile($repo);
 
-        [$code, , $err] = $run();
-        expect($code)->toBe(0)->and($err)->toContain('uploaded to v0.1.0');
-        $release = json_decode(file_get_contents($repo['remote'].'.releases/v0.1.0.json'), true);
-        expect($release['assets'])->toBe([basename($asset) => '{"auto_sync_ref": "dev-develop#abc"}']);
+        expect($code)->toBe(0)->and($out)->toBe('')->and($err)->toContain('last release in main: v0.1.1')
+            ->and(remoteReleases($repo))->toBe($before)
+            ->and(remoteTags($repo))->toHaveCount(2);
+    });
 
-        [, , $err] = $run();
-        expect($err)->toContain('already present: nothing to do');
+    it('completes the same release after an interrupted publication', function () {
+        $repo = releaseHistory();
+        $a = mergePullRequest($repo, 81);
+        $b = mergePullRequest($repo, 82);
+        recordCi($repo, $a);
+        recordCi($repo, $b);
+
+        // the tag of A is created, its release is not
+        [$code, , $err] = reconcile($repo, env: ['RELEASE_TEST_FAIL_RELEASE' => '1']);
+        expect($code)->toBe(1)->and($err)->toContain('Simulated failure')
+            ->and(remoteTags($repo))->toBe(['v0.1.0' => $repo['base'], 'v0.1.1' => $a])
+            ->and(array_keys(remoteReleases($repo)))->toBe(['v0.1.0']);
+
+        // the release of A is created, its manifest is not uploaded
+        [$code, , $err] = reconcile($repo, ['--dry-run']);
+        expect($err)->toContain('last release in main: v0.1.1');
+        [$code, , $err] = runRelease(['reconcile', '--history', $repo['remote'], '--main', 'main'], ['RELEASE_GIT_REMOTE' => $repo['remote'], 'RELEASE_TEST_FAIL_ASSET' => '1']);
+        expect($code)->toBe(1)->and(remoteReleases($repo)['v0.1.1']['assets'])->toBe([]);
+
+        [$code, $out] = reconcile($repo);
+        expect($code)->toBe(0)->and($out)->toBe("v0.1.2={$b} #82\n")
+            ->and(remoteTags($repo))->toBe(['v0.1.0' => $repo['base'], 'v0.1.1' => $a, 'v0.1.2' => $b])
+            ->and(remoteReleases($repo)['v0.1.1']['assets'])->toHaveKey('manifest.json')
+            ->and(remoteReleases($repo)['v0.1.2']['assets'])->toHaveKey('manifest.json');
+    });
+
+    it('validates the record command', function () {
+        $repo = releaseHistory();
+
+        expect(recordCi($repo, 'main')[2])->toContain('Invalid commit sha')
+            ->and(recordCi($repo, str_repeat('a', 40), 'maybe')[2])->toContain('Unknown CI result [maybe]')
+            ->and(recordCi($repo, str_repeat('a', 40), 'skipped')[1])->toBe('recorded '.str_repeat('a', 40)." failure\n");
     });
 });
 
-describe('concurrency', function () {
-    it('gives two close merges two versions when the other run takes the tag first', function () {
-        $repo = tempRepository();
-        [$first, $second] = $repo['commits'];
-
-        // the run for $second reads no tag, then the run for $first creates v0.1.0 before $second does
-        [$code, $out, $err] = publishTo($repo, $second, env: ['RELEASE_TEST_BEFORE_CREATE' => "v0.1.0={$first}"]);
-
-        expect($code)->toBe(0)->and($out)->toBe("tag=v0.1.1\n")->and($err)->toContain("already taken by {$first}: retrying")
-            ->and(remoteTags($repo))->toBe(['v0.1.0' => $first, 'v0.1.1' => $second]);
-    });
-
-    it('gives two merges released at the same moment two distinct tags', function () {
-        $repo = tempRepository();
-        [$first, $second] = $repo['commits'];
+describe('competing publishers', function () {
+    it('gives each merge one version when two publishers run at the same moment', function () {
+        $repo = releaseHistory();
+        $shas = [];
+        foreach ([91, 92, 93] as $number) {
+            $shas[] = $sha = mergePullRequest($repo, $number);
+            recordCi($repo, $sha);
+        }
 
         $logs = [];
-        $start = function (string $sha) use ($repo, &$logs) {
-            $log = tempnam(sys_get_temp_dir(), 'publish');
-            $logs[] = $log;
+        $start = function () use ($repo, &$logs) {
+            $logs[] = $log = tempnam(sys_get_temp_dir(), 'reconcile');
 
-            return proc_open([PHP_BINARY, RELEASE_SCRIPT, 'publish', '--sha', $sha, '--bump', 'patch', '--notes', notesFile()], [1 => ['file', $log, 'w'], 2 => ['file', $log, 'a']], $pipes, null, ['RELEASE_GIT_REMOTE' => $repo['remote']] + getenv());
+            return proc_open([PHP_BINARY, RELEASE_SCRIPT, 'reconcile', '--history', $repo['remote'], '--main', 'main'], [1 => ['file', $log, 'w'], 2 => ['file', $log, 'a']], $pipes, null, ['RELEASE_GIT_REMOTE' => $repo['remote']] + getenv());
         };
-        $a = $start($first);
-        $b = $start($second);
+        $first = $start();
+        $second = $start();
 
-        expect([proc_close($a), proc_close($b)])->toBe([0, 0], implode("\n", array_map('file_get_contents', $logs)));
-        $tags = remoteTags($repo);
-        expect(array_keys($tags))->toBe(['v0.1.0', 'v0.1.1'])
-            ->and(array_values($tags))->toEqualCanonicalizing([$first, $second])
-            ->and(remoteReleases($repo))->toBe(['v0.1.0', 'v0.1.1']);
+        expect([proc_close($first), proc_close($second)])->toBe([0, 0], implode("\n", array_map('file_get_contents', $logs)))
+            ->and(remoteTags($repo))->toBe(['v0.1.0' => $repo['base'], 'v0.1.1' => $shas[0], 'v0.1.2' => $shas[1], 'v0.1.3' => $shas[2]])
+            ->and(array_keys(remoteReleases($repo)))->toBe(['v0.1.0', 'v0.1.1', 'v0.1.2', 'v0.1.3']);
+    });
+
+    it('reuses a tag a competing publisher created for the same merge', function () {
+        $repo = releaseHistory();
+        $a = mergePullRequest($repo, 101);
+        recordCi($repo, $a);
+
+        [$code, $out, $err] = reconcile($repo, env: ['RELEASE_TEST_BEFORE_CREATE' => "v0.1.1={$a}"]);
+
+        expect($code)->toBe(0)->and($out)->toBe("v0.1.1={$a} #101\n")->and($err)->toContain('created concurrently')
+            ->and(remoteTags($repo))->toHaveCount(2);
+    });
+
+    it('never gives a version to an ancestor of an already released commit', function () {
+        $repo = releaseHistory();
+        $a = mergePullRequest($repo, 111);
+        $b = mergePullRequest($repo, 112);
+        recordCi($repo, $a);
+        recordCi($repo, $b);
+
+        // between this run's read and its tag creation, another publisher released B as v0.1.1
+        [$code, $out, $err] = reconcile($repo, env: ['RELEASE_TEST_BEFORE_CREATE' => "v0.1.1={$b}"]);
+
+        expect($code)->toBe(0)->and($out)->toBe('')
+            ->and($err)->toContain("tag v0.1.1 already taken by {$b}: a competing publisher advanced, walking again")
+            ->and($err)->toContain('last release in main: v0.1.1')
+            ->and(remoteTags($repo))->toBe(['v0.1.0' => $repo['base'], 'v0.1.1' => $b]);
     });
 
     it('fails on an ambiguous conflict instead of guessing', function () {
-        $repo = tempRepository();
+        $repo = releaseHistory();
+        $a = mergePullRequest($repo, 121);
+        recordCi($repo, $a);
 
-        [$code, , $err] = publishTo($repo, $repo['commits'][0], env: ['RELEASE_TEST_AMBIGUOUS' => '1']);
+        [$code, , $err] = reconcile($repo, env: ['RELEASE_TEST_AMBIGUOUS' => '1']);
 
         expect($code)->toBe(1)->and($err)->toContain('ambiguous state, nothing published')
-            ->and(remoteTags($repo))->toBe([])->and(remoteReleases($repo))->toBe([]);
+            ->and(remoteTags($repo))->toHaveCount(1);
     });
 });
 
@@ -313,38 +499,73 @@ function fakeGitHub(string $race = '', array $env = []): array
     return [$server, $state, ['GITHUB_API_URL' => "http://127.0.0.1:{$port}", 'GITHUB_REPOSITORY' => 'acme/pkg', 'GITHUB_TOKEN' => 'test-token', 'RELEASE_GIT_REMOTE' => '']];
 }
 
+/**
+ * The fake API with the pull requests of a local history.
+ */
+function githubWithHistory(array $repo, array $env = []): array
+{
+    $pulls = tempnam(sys_get_temp_dir(), 'pulls');
+    $prs = json_decode(file_get_contents($repo['remote'].'.prs.json'), true);
+    file_put_contents($pulls, json_encode(array_map(fn ($pr) => $pr + ['merged_at' => $pr['merged'] ? '2026-11-30T10:00:00Z' : null, 'commits' => array_filter([$pr['merge_commit_sha'], $pr['head']['sha']])], $prs)));
+    [$server, $state, $apiEnv] = fakeGitHub(env: ['FAKE_GITHUB_PULLS' => $pulls] + $env);
+
+    return [$server, $state, $apiEnv];
+}
+
+function reconcileWithApi(array $repo, array $env, array $args = []): array
+{
+    return runRelease(['reconcile', '--history', $repo['remote'], '--main', 'main', ...$args], $env);
+}
+
 describe('GitHub API adapter', function () {
     beforeEach(function () {
-        [$this->server, $this->state, $this->env] = fakeGitHub();
+        $this->repo = releaseHistory(anchor: false);
+        $this->a = mergePullRequest($this->repo, 7, ['release:minor']);
+        $this->b = mergePullRequest($this->repo, 8);
+        [$this->server, $this->state, $this->env] = githubWithHistory($this->repo);
     });
 
     afterEach(fn () => proc_terminate($this->server));
 
-    it('creates the tag, the release and its asset, then reruns as a no-op', function () {
-        $sha = str_repeat('c', 40);
-        $asset = tempnam(sys_get_temp_dir(), 'asset');
-        file_put_contents($asset, '{"auto_sync_ref": "dev-develop#abc"}');
-        $run = fn () => runRelease(['publish', '--sha', $sha, '--bump', 'minor', '--notes', notesFile('Release notes'), '--asset', $asset], $this->env);
+    it('records CI results as commit statuses and releases in merge order, then reruns as a no-op', function () {
+        expect(runRelease(['record', '--sha', $this->b, '--result', 'success'], $this->env)[0])->toBe(0);
+        expect(reconcileWithApi($this->repo, $this->env)[1])->toStartWith("blocked=#7 {$this->a}: CI on the merge commit has not reported yet");
 
-        [$code, $out] = $run();
+        runRelease(['record', '--sha', $this->a, '--result', 'failure'], $this->env);
+        expect(reconcileWithApi($this->repo, $this->env)[1])->toStartWith("blocked=#7 {$this->a}: CI on the merge commit is failure");
+
+        runRelease(['record', '--sha', $this->a, '--result', 'success'], $this->env);
+        [$code, $out] = reconcileWithApi($this->repo, $this->env);
         $state = json_decode(file_get_contents($this->state), true);
-        expect($code)->toBe(0)->and($out)->toBe("tag=v0.1.0\n")
-            ->and($state['refs'])->toBe(['v0.1.0' => $sha])
-            ->and($state['releases']['v0.1.0']['body'])->toBe('Release notes')
-            ->and($state['assets']['v0.1.0'][basename($asset)])->toBe('{"auto_sync_ref": "dev-develop#abc"}');
 
-        [$code, $out, $err] = $run();
-        expect($code)->toBe(0)->and($out)->toBe("tag=v0.1.0\n")->and($err)->toContain('already present');
+        expect($code)->toBe(0)->and($out)->toBe("v0.1.0={$this->a} #7\nv0.1.1={$this->b} #8\n")
+            ->and($state['refs'])->toBe(['v0.1.0' => $this->a, 'v0.1.1' => $this->b])
+            ->and($state['releases']['v0.1.0']['body'])->toStartWith('## Change 7 (#7)')
+            ->and(json_decode($state['assets']['v0.1.1']['manifest.json'], true)['auto_sync_ref'])->toBe('dev-develop#pr-8')
+            ->and(end($state['statuses'][$this->a]))->toBe(['state' => 'success', 'context' => 'release/ci', 'description' => 'CI on the merge commit: success']);
+
+        [$code, $out, $err] = reconcileWithApi($this->repo, $this->env);
+        expect($code)->toBe(0)->and($out)->toBe('')->and($err)->toContain('last release in main: v0.1.1');
+    });
+
+    it('skips a commit whose only pull request is not merged at that commit', function () {
+        runRelease(['record', '--sha', $this->a, '--result', 'success'], $this->env);
+        runRelease(['record', '--sha', $this->b, '--result', 'success'], $this->env);
+
+        // the second parent of a merge commit is the head of #7: never released on its own
+        [$code, $out, $err] = reconcileWithApi($this->repo, $this->env);
+        expect($code)->toBe(0)->and($out)->toBe("v0.1.0={$this->a} #7\nv0.1.1={$this->b} #8\n")
+            ->and($err)->toContain("{$this->repo['base']}: not the merge commit");
     });
 
     it('surfaces an API error', function () {
-        [$code, , $err] = runRelease(['publish', '--sha', str_repeat('c', 40), '--bump', 'patch', '--notes', notesFile()], ['GITHUB_TOKEN' => 'wrong'] + $this->env);
+        [$code, , $err] = reconcileWithApi($this->repo, ['GITHUB_TOKEN' => 'wrong'] + $this->env);
 
         expect($code)->toBe(1)->and($err)->toContain('HTTP 401');
     });
 
     it('requires a repository and a token', function () {
-        [$code, , $err] = runRelease(['publish', '--sha', str_repeat('c', 40), '--notes', notesFile()], ['GITHUB_TOKEN' => '', 'RELEASE_GIT_REMOTE' => '']);
+        [$code, , $err] = runRelease(['record', '--sha', $this->a, '--result', 'success'], ['GITHUB_TOKEN' => '', 'RELEASE_GIT_REMOTE' => '']);
 
         expect($code)->toBe(1)->and($err)->toContain('is not set');
     });
@@ -352,56 +573,72 @@ describe('GitHub API adapter', function () {
 
 describe('GitHub API adapter after a failed upload', function () {
     beforeEach(function () {
-        [$this->server, $this->state, $this->env] = fakeGitHub(env: ['FAKE_GITHUB_FAIL_UPLOAD' => '1']);
+        $this->repo = releaseHistory();
+        $this->a = mergePullRequest($this->repo, 9);
+        [$this->server, $this->state, $this->env] = githubWithHistory($this->repo, ['FAKE_GITHUB_FAIL_UPLOAD' => '1']);
+        // v0.1.0 is published, with its manifest
+        file_put_contents($this->state, json_encode(['refs' => ['v0.1.0' => $this->repo['base']], 'releases' => ['v0.1.0' => ['tag_name' => 'v0.1.0', 'body' => 'initial']], 'assets' => ['v0.1.0' => ['manifest.json' => '{}']]]));
+        runRelease(['record', '--sha', $this->a, '--result', 'success'], $this->env);
     });
 
     afterEach(fn () => proc_terminate($this->server));
 
-    it('completes the release on the rerun', function () {
-        $asset = tempnam(sys_get_temp_dir(), 'asset');
-        file_put_contents($asset, '{}');
-        $run = fn () => runRelease(['publish', '--sha', str_repeat('c', 40), '--bump', 'patch', '--notes', notesFile(), '--asset', $asset], $this->env);
-
-        [$code, , $err] = $run();
+    it('completes the same release on the rerun', function () {
+        [$code, , $err] = reconcileWithApi($this->repo, $this->env);
         expect($code)->toBe(1)->and($err)->toContain('HTTP 502');
 
-        [$code] = $run();
         $state = json_decode(file_get_contents($this->state), true);
-        expect($code)->toBe(0)->and(array_keys($state['releases']))->toBe(['v0.1.0'])
-            ->and($state['assets']['v0.1.0'])->toBe([basename($asset) => '{}']);
+        expect($state['refs'])->toBe(['v0.1.0' => $this->repo['base'], 'v0.1.1' => $this->a])
+            ->and($state['assets'])->not->toHaveKey('v0.1.1');
+
+        // the tag is now the last release: the rerun completes it from the tagged commit, without a new version
+        [$code, $out, $err] = reconcileWithApi($this->repo, $this->env);
+        $state = json_decode(file_get_contents($this->state), true);
+        expect($code)->toBe(0, $err)->and($out)->toBe('')
+            ->and($err)->toContain('asset manifest.json uploaded to v0.1.1')
+            ->and(array_keys($state['refs']))->toBe(['v0.1.0', 'v0.1.1'])
+            ->and(json_decode($state['assets']['v0.1.1']['manifest.json'], true)['auto_sync_ref'])->toBe('dev-develop#pr-9');
     });
 });
 
 describe('GitHub API adapter when a concurrent run uploads the asset first', function () {
     beforeEach(function () {
-        [$this->server, $this->state, $this->env] = fakeGitHub(env: ['FAKE_GITHUB_UPLOAD_RACE' => '1']);
+        $this->repo = releaseHistory(anchor: false);
+        $this->a = mergePullRequest($this->repo, 10);
+        [$this->server, $this->state, $this->env] = githubWithHistory($this->repo, ['FAKE_GITHUB_UPLOAD_RACE' => '1']);
+        runRelease(['record', '--sha', $this->a, '--result', 'success'], $this->env);
     });
 
     afterEach(fn () => proc_terminate($this->server));
 
     it('accepts the asset the other run uploaded and never replaces it', function () {
-        $asset = tempnam(sys_get_temp_dir(), 'asset');
-        file_put_contents($asset, '{}');
-
-        [$code, , $err] = runRelease(['publish', '--sha', str_repeat('d', 40), '--bump', 'patch', '--notes', notesFile(), '--asset', $asset], $this->env);
+        [$code, , $err] = reconcileWithApi($this->repo, $this->env);
 
         $state = json_decode(file_get_contents($this->state), true);
         expect($code)->toBe(0, $err)
-            ->and($state['assets']['v0.1.0'])->toBe([basename($asset) => 'uploaded by the other run']);
+            ->and($state['assets']['v0.1.0'])->toBe(['manifest.json' => 'uploaded by the other run']);
     });
 });
 
 describe('GitHub API adapter under a race', function () {
     beforeEach(function () {
-        [$this->server, $this->state, $this->env] = fakeGitHub('v0.1.0='.str_repeat('d', 40));
+        $this->repo = releaseHistory(anchor: false);
+        $this->a = mergePullRequest($this->repo, 12);
+        [$this->server, $this->state, $this->env] = githubWithHistory($this->repo);
+        runRelease(['record', '--sha', $this->a, '--result', 'success'], $this->env);
+        // a competing publisher creates the same tag for the same merge first
+        $state = json_decode(file_get_contents($this->state), true);
+        proc_terminate($this->server);
+        [$this->server, $this->state, $this->env] = githubWithHistory($this->repo, ['FAKE_GITHUB_RACE' => "v0.1.0={$this->a}"]);
+        file_put_contents($this->state, json_encode($state));
     });
 
     afterEach(fn () => proc_terminate($this->server));
 
-    it('takes the next version when the API refuses an existing tag', function () {
-        [$code, $out] = runRelease(['publish', '--sha', str_repeat('c', 40), '--bump', 'patch', '--notes', notesFile()], $this->env);
+    it('reuses the tag when the API refuses it for the same commit', function () {
+        [$code, $out, $err] = reconcileWithApi($this->repo, $this->env);
 
-        expect($code)->toBe(0)->and($out)->toBe("tag=v0.1.1\n")
-            ->and(json_decode(file_get_contents($this->state), true)['refs'])->toBe(['v0.1.0' => str_repeat('d', 40), 'v0.1.1' => str_repeat('c', 40)]);
+        expect($code)->toBe(0, $err)->and($out)->toBe("v0.1.0={$this->a} #12\n")
+            ->and(json_decode(file_get_contents($this->state), true)['refs'])->toBe(['v0.1.0' => $this->a]);
     });
 });

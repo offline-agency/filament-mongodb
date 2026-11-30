@@ -6,7 +6,11 @@
  */
 
 $stateFile = getenv('FAKE_GITHUB_STATE');
-$state = is_file($stateFile) ? json_decode(file_get_contents($stateFile), true) : ['refs' => [], 'releases' => [], 'assets' => []];
+$state = is_file($stateFile) ? json_decode(file_get_contents($stateFile), true) : ['refs' => [], 'releases' => [], 'assets' => [], 'pulls' => [], 'statuses' => []];
+// pull requests seeded by the test: [{number, merge_commit_sha, merged_at, base, labels, title, body}]
+if (($state['pulls'] ?? []) === [] && is_file((string) getenv('FAKE_GITHUB_PULLS'))) {
+    $state['pulls'] = json_decode(file_get_contents(getenv('FAKE_GITHUB_PULLS')), true);
+}
 $method = $_SERVER['REQUEST_METHOD'];
 $path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
 $body = json_decode((string) file_get_contents('php://input'), true);
@@ -77,6 +81,18 @@ if ($method === 'POST' && preg_match('#^/uploads/(.+)/assets$#', $path, $m)) {
     $state['assets'][$m[1]][$_GET['name']] = file_get_contents('php://input');
 
     return $respond(201, ['name' => $_GET['name']]);
+}
+
+if ($method === 'GET' && preg_match('#^/repos/acme/pkg/commits/([0-9a-f]{40})/pulls$#', $path, $m)) {
+    return $respond(200, array_values(array_filter($state['pulls'] ?? [], fn ($pr) => in_array($m[1], $pr['commits'] ?? [$pr['merge_commit_sha']], true))));
+}
+if ($method === 'GET' && preg_match('#^/repos/acme/pkg/commits/([0-9a-f]{40})/statuses$#', $path, $m)) {
+    return $respond(200, array_reverse($state['statuses'][$m[1]] ?? []));
+}
+if ($method === 'POST' && preg_match('#^/repos/acme/pkg/statuses/([0-9a-f]{40})$#', $path, $m)) {
+    $state['statuses'][$m[1]][] = $body;
+
+    return $respond(201, $body);
 }
 
 return $respond(404, ['message' => "No fake for {$method} {$path}"]);

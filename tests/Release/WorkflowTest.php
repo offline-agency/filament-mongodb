@@ -15,25 +15,42 @@ it('runs every step with bash -e -o pipefail, so a command piped into tee still 
     expect(workflow($file)['defaults']['run']['shell'] ?? null)->toBe('bash');
 })->with(fn () => array_map('basename', glob(__DIR__.'/../../.github/workflows/*.yml')));
 
-it('publishes only a merged pull request, after CI on the merge commit, with write access in that job only', function () {
+it('releases accepted merge commits in order, with write access only where needed', function () {
     $release = workflow('release.yml');
+    $jobs = $release['jobs'];
 
-    expect($release['on'])->toBe(['pull_request' => ['types' => ['closed'], 'branches' => ['main']]])
+    // pull_request_target: the base repository's token also for a fork; only commits already in main are checked out
+    expect($release['on']['pull_request_target'])->toBe(['types' => ['closed'], 'branches' => ['main']])
+        ->and($release['on'])->not->toHaveKey('pull_request')
+        ->and(array_keys($release['on']['workflow_dispatch']['inputs']))->toBe(['sha', 'dry_run'])
         ->and($release)->not->toHaveKey('concurrency')
         ->and($release['permissions'])->toBe(['contents' => 'read'])
-        ->and($release['jobs']['plan']['if'])->toBe('github.event.pull_request.merged == true')
-        ->and($release['jobs']['plan']['steps'][0]['with']['ref'])->toBe('${{ github.event.pull_request.merge_commit_sha }}')
-        ->and($release['jobs']['ci']['uses'])->toBe('./.github/workflows/ci.yml')
-        ->and($release['jobs']['ci']['with']['ref'])->toBe('${{ needs.plan.outputs.sha }}')
-        ->and($release['jobs']['publish']['needs'])->toBe(['plan', 'ci'])
-        ->and($release['jobs']['publish']['if'])->toContain("needs.ci.result == 'success'")
-        ->and($release['jobs']['publish']['permissions'])->toBe(['contents' => 'write']);
+        ->and($jobs['plan']['if'])->toBe("github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true")
+        ->and($jobs['ci']['uses'])->toBe('./.github/workflows/ci.yml')
+        ->and($jobs['ci']['with']['ref'])->toBe('${{ needs.plan.outputs.sha }}')
+        ->and($jobs['record']['needs'])->toBe(['plan', 'ci'])
+        ->and($jobs['record']['if'])->toContain('always()')
+        ->and($jobs['record']['permissions'])->toBe(['contents' => 'read', 'statuses' => 'write'])
+        ->and($jobs['publish']['needs'])->toBe(['plan', 'record'])
+        ->and($jobs['publish']['concurrency'])->toBe(['group' => 'release-publish', 'cancel-in-progress' => false])
+        ->and($jobs['publish']['permissions'])->toBe(['contents' => 'write', 'pull-requests' => 'read', 'statuses' => 'read']);
 
     foreach (['plan', 'ci'] as $job) {
-        expect($release['jobs'][$job])->not->toHaveKey('permissions');
+        expect($jobs[$job])->not->toHaveKey('permissions');
     }
-    // pull request fields never interpolated into a shell line
-    expect(file_get_contents(__DIR__.'/../../.github/workflows/release.yml'))->not->toMatch('/\$\{\{\s*github\.event\.pull_request\.(title|body|head)/');
+
+    // never the pull request head: main, or the merge commit through CI
+    foreach (['plan', 'record', 'publish'] as $job) {
+        expect($jobs[$job]['steps'][0]['uses'])->toBe('actions/checkout@v5')
+            ->and($jobs[$job]['steps'][0]['with']['ref'])->toBe('main');
+    }
+    expect($jobs['publish']['steps'][0]['with']['fetch-depth'])->toBe(0)
+        ->and(end($jobs['publish']['steps'])['run'])->toContain('reconcile --history .git --main origin/main');
+
+    // pull request fields and inputs never interpolated into a shell line
+    $text = file_get_contents(__DIR__.'/../../.github/workflows/release.yml');
+    expect($text)->not->toMatch('/\$\{\{\s*github\.event\.pull_request\.(title|body|head)/')
+        ->and($text)->not->toMatch('/run:[^\n]*\$\{\{/');
 });
 
 it('makes the single required CI check depend on every job and fail unless all succeeded', function () {
