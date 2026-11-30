@@ -13,6 +13,7 @@ use Illuminate\Support\Facades\Queue;
 use OfflineAgency\FilamentMongoDB\AutoSync\MongoAutoSyncDriver;
 use OfflineAgency\FilamentMongoDB\AutoSync\PendingDeletion;
 use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\AutoSync\DatabasePerTenantResolver;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Article;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Category;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Comment;
@@ -22,6 +23,7 @@ use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\EditArticle;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\ListArticles;
 use OfflineAgency\MongoAutoSync\Exceptions\InvalidConfigurationException;
+use OfflineAgency\MongoAutoSync\Jobs\SyncTargetJob;
 
 use function Pest\Livewire\livewire;
 
@@ -239,5 +241,70 @@ it('has nothing to resume without Auto Sync', function () {
         $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('Auto Sync is not installed')->assertSuccessful();
     } finally {
         MongoAutoSyncDriver::$upstreamModel = 'OfflineAgency\MongoAutoSync\Http\Models\MDModel';
+    }
+});
+
+it('journals a deletion in its tenant database and resumes it there, with --tenant', function () {
+    config()->set('laravel-mongo-auto-sync.context_resolver', DatabasePerTenantResolver::class);
+    $resolver = new DatabasePerTenantResolver;
+
+    try {
+        $article = $resolver->run('acme', function () {
+            $news = Category::query()->create(['name' => 'News', 'slug' => 'news']);
+            $article = linkedArticle('Tenant', [$news], $news);
+            Comment::deleting(fn () => throw new RuntimeException('child delete failed'));
+
+            expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->delete($article))->toThrow(RuntimeException::class);
+            expect(journal())->toHaveCount(1)
+                ->and(journal()[0]['context'])->toBe(['connection' => 'mongodb', 'database' => DatabasePerTenantResolver::database('acme'), 'tenant' => 'acme']);
+
+            return $article;
+        });
+
+        restartApplication();
+        config()->set('laravel-mongo-auto-sync.context_resolver', DatabasePerTenantResolver::class);
+
+        // the default database has no entry: the command says where to look
+        $this->artisan('filament-mongodb:resume-deletions')
+            ->expectsOutputToContain('Pass --tenant for each tenant')
+            ->expectsOutputToContain('No pending deletion')
+            ->assertSuccessful();
+
+        $this->artisan('filament-mongodb:resume-deletions', ['--tenant' => ['acme']])->expectsOutputToContain('finished')->assertSuccessful();
+
+        $resolver->run('acme', fn () => expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+            ->and(journal())->toBe([]));
+    } finally {
+        $resolver->run('acme', fn () => DB::connection('mongodb')->getDatabase()->drop());
+    }
+});
+
+it('refuses --tenant without a context resolver', function () {
+    $this->artisan('filament-mongodb:resume-deletions', ['--tenant' => ['acme']])
+        ->expectsOutputToContain('--tenant needs an Auto Sync context_resolver')
+        ->assertFailed();
+});
+
+it('finishes a background removal whose job failed, when the failed job is retried after a restart', function () {
+    $article = linkedArticle('Worker', [$this->news, $this->tech], $this->tech);
+    config()->set('laravel-mongo-auto-sync.use_background_sync', true);
+    Queue::fake();
+
+    livewire(ListArticles::class)->callAction(TestAction::make('delete')->table($article));
+
+    // dispatched: the journal entry is done, the copies wait for the worker
+    expect(journal())->toBe([])
+        ->and(traces($article)['copies'])->toBe(['news.articles', 'tech.articles', 'tech.primary_articles']);
+    // the payload a failed job keeps in failed_jobs, until queue:retry
+    $payloads = Queue::pushed(SyncTargetJob::class)->map(fn (SyncTargetJob $job) => serialize($job))->all();
+    expect($payloads)->not->toBeEmpty();
+
+    restartApplication();
+
+    foreach ([1, 2] as $attempt) { // a retry, then a duplicate retry
+        foreach ($payloads as $payload) {
+            unserialize($payload)->handle();
+        }
+        expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []]);
     }
 });

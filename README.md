@@ -236,10 +236,14 @@ The traits override only `handleRecordCreation()` and `handleRecordUpdate()`. Th
   php artisan filament-mongodb:resume-deletions --dry-run            # list: Model [key] (status, attempts: N) — error
   php artisan filament-mongodb:resume-deletions                      # finish them, oldest first
   php artisan filament-mongodb:resume-deletions --connection=tenant  # another MongoDB connection
+  php artisan filament-mongodb:resume-deletions --tenant=acme --tenant=globex  # Auto Sync context_resolver: each tenant's database
   ```
+
+  With an Auto Sync `context_resolver` (a database per tenant behind one connection name), the entry is written in the tenant's database with the context Auto Sync captures for its jobs (connection, database, tenant), and it is resumed inside that context. The command reads only the databases it is pointed at: without `--tenant` it warns that other tenants are not read.
 
   - `pending` with no error: the process stopped between the journal and the end of the cleanup. If the record is still stored, it was never deleted and the entry is dropped (`not deleted`); delete it again from the panel if you still want it gone.
   - `failed`: the cleanup threw; `error` holds the exception class and message. Fix the cause (for example start the queue), then resume.
+  - Background mode: once the `SyncTargetJob` removals are dispatched, the entry is complete. A job that fails later is in Laravel's failed jobs (`php artisan queue:failed`) and is finished with `php artisan queue:retry`: the job reloads the source, so for a deleted record it only removes the copies, and a duplicate retry changes nothing. A dispatch that fails keeps the entry as `failed`.
   - Resuming rebuilds the record from the journaled attributes, so it works after a restart and with the record gone. It runs `destroyWithSync()` again and, in background mode, dispatches the `SyncTargetJob` removals again. Both are idempotent: Auto Sync removes only the copies and children that still reference the record, and a job for a deleted source only removes copies. A failure keeps the entry, with the new error, and the command exits non-zero. Schedule it (for example hourly) or run it after an incident.
   - Cost: one upsert before and one delete after every synchronised deletion (see the benchmark).
 - **Tenancy.**

@@ -9,6 +9,7 @@ use MongoDB\BSON\UTCDateTime;
 use MongoDB\Collection;
 use MongoDB\Laravel\Connection;
 use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
+use OfflineAgency\MongoAutoSync\Context\SyncContext;
 use OfflineAgency\MongoAutoSync\Helpers\SyncHelper;
 use OfflineAgency\MongoAutoSync\Http\Models\MDModel;
 use OfflineAgency\MongoAutoSync\Jobs\SyncTargetJob;
@@ -23,6 +24,9 @@ use Throwable;
  * complete. An entry that remains is a deletion to finish: `php artisan filament-mongodb:resume-deletions`
  * finishes it from the journaled attributes, also after a restart and when the record is gone. Finishing is
  * idempotent: Auto Sync removes only the copies and children that still reference the record.
+ *
+ * With an Auto Sync context_resolver (a database per tenant), the entry is written in the tenant's database and
+ * carries the context Auto Sync captures for its jobs (connection, database, tenant); resume() runs inside it.
  *
  * Bookkeeping cost: one upsert before and one delete after every synchronised deletion.
  */
@@ -45,7 +49,7 @@ final class PendingDeletion
         self::collection($connection)->updateOne(
             ['model' => $record::class, 'key' => self::key($record)],
             [
-                '$set' => ['connection' => $connection, 'resource' => $resource, 'attributes' => $record->getAttributes(), 'status' => 'pending', 'error' => null, 'updated_at' => $now],
+                '$set' => ['connection' => $connection, 'context' => SyncContext::capture($record)->toArray(), 'resource' => $resource, 'attributes' => $record->getAttributes(), 'status' => 'pending', 'error' => null, 'updated_at' => $now],
                 '$setOnInsert' => ['attempts' => 0, 'created_at' => $now],
             ],
             ['upsert' => true],
@@ -119,6 +123,18 @@ final class PendingDeletion
      * @throws Throwable the cleanup failure (the entry stays, with the error)
      */
     public static function resume(array $entry): string
+    {
+        $context = $entry['context'] ?? null;
+
+        // the context of the deletion (its database, its tenant), checked against the connection as Auto Sync does
+        return is_array($context) ? SyncContext::fromArray($context)->run(static fn (): string => self::resumeHere($entry)) : self::resumeHere($entry);
+    }
+
+    /**
+     * @param  array<string, mixed>  $entry
+     * @return 'finished'|'not deleted'
+     */
+    private static function resumeHere(array $entry): string
     {
         $class = $entry['model'];
         if (! is_string($class) || ! is_subclass_of($class, MDModel::class)) {

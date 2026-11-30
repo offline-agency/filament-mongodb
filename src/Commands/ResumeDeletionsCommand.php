@@ -5,6 +5,7 @@ namespace OfflineAgency\FilamentMongoDB\Commands;
 use Illuminate\Console\Command;
 use OfflineAgency\FilamentMongoDB\AutoSync\MongoAutoSyncDriver;
 use OfflineAgency\FilamentMongoDB\AutoSync\PendingDeletion;
+use OfflineAgency\MongoAutoSync\Context\SyncContext;
 use Throwable;
 
 /**
@@ -14,6 +15,7 @@ final class ResumeDeletionsCommand extends Command
 {
     protected $signature = 'filament-mongodb:resume-deletions
         {--connection= : The MongoDB connection of the journal (default: the default connection)}
+        {--tenant=* : With an Auto Sync context_resolver, the tenants whose databases hold journals (repeatable)}
         {--dry-run : List the pending deletions without finishing them}';
 
     protected $description = 'Finish the synchronised deletions whose cleanup of children or target copies did not complete';
@@ -27,7 +29,37 @@ final class ResumeDeletionsCommand extends Command
         }
 
         $connection = $this->option('connection');
-        $entries = PendingDeletion::pending(is_string($connection) && $connection !== '' ? $connection : null);
+        $connection = is_string($connection) && $connection !== '' ? $connection : null;
+        /** @var list<string> $tenants */
+        $tenants = array_values(array_filter((array) $this->option('tenant'), is_string(...)));
+        $resolver = SyncContext::resolver();
+
+        if ($tenants === []) {
+            if ($resolver !== null) {
+                $this->components->warn('An Auto Sync context_resolver is configured: only the current database is read. Pass --tenant for each tenant.');
+            }
+
+            return $this->resumeEntries($connection);
+        }
+
+        if ($resolver === null) {
+            $this->components->error('--tenant needs an Auto Sync context_resolver.');
+
+            return self::FAILURE;
+        }
+
+        $result = self::SUCCESS;
+        foreach ($tenants as $tenant) {
+            $this->components->info("Tenant {$tenant}");
+            $result = max($result, $resolver->run($tenant, fn (): int => $this->resumeEntries($connection)));
+        }
+
+        return $result;
+    }
+
+    private function resumeEntries(?string $connection): int
+    {
+        $entries = PendingDeletion::pending($connection);
 
         if ($entries === []) {
             $this->components->info('No pending deletion.');
