@@ -24,6 +24,7 @@ use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Gadget;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Post;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\CreateArticle;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\EditArticle;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\AuthorResource\Pages\EditAuthor;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\AuthorResource\RelationManagers\ArticlesRelationManager;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\AuthorResource\RelationManagers\PostsRelationManager;
@@ -466,4 +467,13 @@ it('counts the whole selection when a custom query deletion does not return a co
 
     expect(rawDocument('articles', $first->getKey()))->toBeNull()
         ->and(rawDocument('articles', $second->getKey()))->toBeNull();
+});
+
+it('lets a component-only save through when the form has no relationship component', function () {
+    $article = Article::query()->create(['title' => 'Kept', 'status' => 'draft']);
+    $page = livewire(EditArticle::class, ['record' => (string) $article->getKey()]);
+
+    $page->instance()->saveFormComponentOnly(collect($page->instance()->form->getFlatComponents(withHidden: true))->first(fn ($field) => $field->getName() === 'title'));
+
+    expect(rawDocument('articles', $article->getKey()))->toMatchArray(['title' => 'Kept', 'status' => 'draft']);
 });

@@ -186,3 +186,13 @@ describe('references of a relationship with a target', function () {
         expect($documents)->toHaveCount(1);
     });
 });
+
+it('refuses several values for an EmbedsOne relationship without a target', function () {
+    $model = new class extends Article
+    {
+        protected $mongoRelation = ['address' => ['type' => 'EmbedsOne', 'model' => Category::class]];
+    };
+
+    expect(fn () => RelationshipPayload::build($model, ['address' => [['city' => 'Turin'], ['city' => 'Milan']]], creating: false))
+        ->toThrow(AutoSyncConfigurationException::class, 'takes a single value');
+});
