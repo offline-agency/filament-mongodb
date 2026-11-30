@@ -10,6 +10,7 @@ use Filament\Actions\Testing\TestAction;
 use Illuminate\Queue\NullQueue;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
+use MongoDB\BSON\ObjectId;
 use OfflineAgency\FilamentMongoDB\AutoSync\MongoAutoSyncDriver;
 use OfflineAgency\FilamentMongoDB\AutoSync\PendingDeletion;
 use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
@@ -307,4 +308,42 @@ it('finishes a background removal whose job failed, when the failed job is retri
         }
         expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []]);
     }
+});
+
+it('keeps one journal entry per record when two keys have the same string form', function () {
+    $driver = MongoAutoSyncDriver::forResource(ArticleResource::class);
+    // laravel-mongodb stores a hexadecimal string id as an ObjectId: that pair cannot coexist; 123 and "123" can
+    $number = Article::query()->create(['id' => 123, 'title' => 'Number', 'status' => 'draft']);
+    $digits = Article::query()->create(['id' => '123', 'title' => 'Digits', 'status' => 'draft']);
+    $generated = Article::query()->create(['title' => 'Generated', 'status' => 'draft']);
+    // the cleanup of Number and Generated fails on their child
+    Comment::query()->create(['body' => 'Number cleanup failed', 'article_id' => $number->getKey()]);
+    Comment::query()->create(['body' => 'Generated cleanup failed', 'article_id' => (string) $generated->getKey()]);
+    Comment::deleting(fn (Comment $comment) => throw new RuntimeException($comment->body));
+
+    expect(fn () => $driver->delete($number))->toThrow(RuntimeException::class, 'Number cleanup failed')
+        ->and(fn () => $driver->delete($generated))->toThrow(RuntimeException::class, 'Generated cleanup failed');
+    // the twin is deleted normally: its entry opens and closes without touching the failed one
+    expect($driver->delete($digits))->toBeTrue();
+
+    expect(array_map(fn (array $entry) => get_debug_type($entry['key']), journal()))->toBe(['int', ObjectId::class]);
+
+    restartApplication();
+    Comment::query()->update(['body' => 'fixed']);
+    $this->artisan('filament-mongodb:resume-deletions', ['--dry-run' => true])
+        ->expectsOutputToContain(Article::class.' [123]')
+        ->expectsOutputToContain(Article::class." [{$generated->getKey()}]")
+        ->assertSuccessful();
+    $this->artisan('filament-mongodb:resume-deletions')->assertSuccessful();
+    expect(journal())->toBe([]);
+});
+
+it('warns when failed background jobs are not kept', function () {
+    config()->set('laravel-mongo-auto-sync.use_background_sync', true);
+    config()->set('queue.failed.driver', 'null');
+
+    $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('queue.failed.driver is null')->assertSuccessful();
+
+    config()->set('queue.failed.driver', 'database-uuids');
+    $this->artisan('filament-mongodb:resume-deletions')->doesntExpectOutputToContain('queue.failed.driver')->assertSuccessful();
 });

@@ -6,6 +6,7 @@ use Illuminate\Console\Command;
 use OfflineAgency\FilamentMongoDB\AutoSync\MongoAutoSyncDriver;
 use OfflineAgency\FilamentMongoDB\AutoSync\PendingDeletion;
 use OfflineAgency\MongoAutoSync\Context\SyncContext;
+use Stringable;
 use Throwable;
 
 /**
@@ -26,6 +27,11 @@ final class ResumeDeletionsCommand extends Command
             $this->components->info('Auto Sync is not installed: there are no synchronised deletions.');
 
             return self::SUCCESS;
+        }
+
+        // after dispatch, a background removal that fails is recovered by queue:retry, from the failed jobs
+        if (config('laravel-mongo-auto-sync.use_background_sync') && in_array(config('queue.failed.driver'), [null, 'null'], true)) {
+            $this->components->warn('Background sync is on and queue.failed.driver is null: a SyncTargetJob that fails after dispatch is not kept and cannot be retried.');
         }
 
         $connection = $this->option('connection');
@@ -91,6 +97,6 @@ final class ResumeDeletionsCommand extends Command
 
     private static function text(mixed $value): string
     {
-        return is_scalar($value) ? (string) $value : '';
+        return is_scalar($value) || $value instanceof Stringable ? (string) $value : '';
     }
 }

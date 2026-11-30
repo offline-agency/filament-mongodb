@@ -191,9 +191,13 @@ final class PendingDeletion
         return is_string($connection) ? $connection : 'mongodb';
     }
 
-    private static function key(MDModel $record): string
+    /**
+     * The key as stored, with its BSON type: an ObjectId and its hexadecimal string, or 123 and "123", are
+     * different records and must not share a journal entry.
+     */
+    private static function key(MDModel $record): mixed
     {
-        return SyncHelper::toString($record->getKey());
+        return $record->getAttributes()[$record->getKeyName()] ?? $record->getKey();
     }
 
     private static function collection(string $connection): Collection
