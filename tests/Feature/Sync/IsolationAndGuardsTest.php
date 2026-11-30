@@ -8,6 +8,9 @@
 
 use Filament\Actions\Testing\TestAction;
 use Filament\Facades\Filament;
+use Illuminate\Database\Eloquent\Builder as EloquentBuilder;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Scope;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use OfflineAgency\FilamentMongoDB\AutoSync\MongoAutoSyncDriver;
@@ -392,4 +395,75 @@ describe('inline edits of numeric record keys', function () {
         expect(rawDocument('posts', '0123')['status'])->toBe('archived')
             ->and(rawDocument('posts', '123')['status'])->toBe('published');
     });
+});
+
+it('deletes the selected native records with one query when the bulk action does not fetch them', function () {
+    [$first, $second, $published, $other] = seedRecords(Article::class, [
+        ['title' => 'First', 'status' => 'draft'],
+        ['title' => 'Second', 'status' => 'draft'],
+        ['title' => 'Published', 'status' => 'published'],
+        ['title' => 'Other', 'status' => 'draft'],
+    ]);
+
+    livewire(ListNativeArticles::class)
+        ->filterTable('status', 'draft')
+        ->selectTableRecords([$first->getKey(), $second->getKey()])
+        ->callAction(TestAction::make('deleteByQuery')->table()->bulk())
+        ->assertNotified(__('filament-actions::delete.multiple.notifications.deleted.title'));
+
+    expect(rawDocument('articles', $first->getKey()))->toBeNull()
+        ->and(rawDocument('articles', $second->getKey()))->toBeNull()
+        ->and(rawDocument('articles', $published->getKey()))->not->toBeNull()
+        ->and(rawDocument('articles', $other->getKey()))->not->toBeNull()
+        ->and($this->syncEvents)->toBe([]);
+});
+
+it('reports a native query deletion that fails as a complete failure', function () {
+    [$article] = seedRecords(Article::class, [['title' => 'Stays', 'status' => 'draft']]);
+    // a global scope whose query deletion fails (extend() runs when the scope is added to a query)
+    Article::addGlobalScope('failingDelete', new class implements Scope
+    {
+        public function apply(EloquentBuilder $builder, Model $model): void {}
+
+        public function extend(EloquentBuilder $builder): void
+        {
+            $builder->onDelete(fn () => throw new RuntimeException('query delete failed'));
+        }
+    });
+
+    try {
+        livewire(ListNativeArticles::class)
+            ->selectTableRecords([$article->getKey()])
+            ->callAction(TestAction::make('deleteByQuery')->table()->bulk())
+            ->assertNotified(trans_choice('filament-actions::delete.multiple.notifications.deleted_none.title', 1, ['count' => 1, 'total' => 1]));
+    } finally {
+        Article::clearBootedModels();
+    }
+
+    expect(rawDocument('articles', $article->getKey()))->not->toBeNull();
+});
+
+it('counts the whole selection when a custom query deletion does not return a count', function () {
+    [$first, $second] = seedRecords(Article::class, [['title' => 'First', 'status' => 'draft'], ['title' => 'Second', 'status' => 'draft']]);
+    Article::addGlobalScope('booleanDelete', new class implements Scope
+    {
+        public function apply(EloquentBuilder $builder, Model $model): void {}
+
+        public function extend(EloquentBuilder $builder): void
+        {
+            $builder->onDelete(fn (EloquentBuilder $builder): bool => $builder->toBase()->delete() > 0);
+        }
+    });
+
+    try {
+        livewire(ListNativeArticles::class)
+            ->selectTableRecords([$first->getKey(), $second->getKey()])
+            ->callAction(TestAction::make('deleteByQuery')->table()->bulk())
+            ->assertNotified(__('filament-actions::delete.multiple.notifications.deleted.title'));
+    } finally {
+        Article::clearBootedModels();
+    }
+
+    expect(rawDocument('articles', $first->getKey()))->toBeNull()
+        ->and(rawDocument('articles', $second->getKey()))->toBeNull();
 });

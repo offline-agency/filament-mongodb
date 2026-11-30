@@ -12,7 +12,8 @@ use Throwable;
 /**
  * Filament's DeleteBulkAction where each selected record of a synchronised Resource is deleted with
  * destroyWithSync(), one by one, and reported to Filament's bulk notifications (success, partial, none) as the
- * native action does. Records of a Resource on the native path are deleted with delete().
+ * native action does. Records of a Resource on the native path are deleted with delete(), or with the selected
+ * records query when the action does not fetch them (fetchSelectedRecords(false)), as Filament's own action does.
  */
 class SyncedDeleteBulkAction extends DeleteBulkAction
 {
@@ -25,8 +26,20 @@ class SyncedDeleteBulkAction extends DeleteBulkAction
             $resource = $model === null ? null : MongoAutoSyncDriver::resourceFor($livewire, $model);
             $driver = $resource === null ? null : MongoAutoSyncDriver::forResource($resource);
 
-            if ($driver !== null && ! $action->shouldFetchSelectedRecords()) {
-                throw AutoSyncConfigurationException::bulkDeleteWithoutRecords((string) $resource);
+            if (! $action->shouldFetchSelectedRecords()) {
+                // a synchronised record is deleted one by one; a native selection, as Filament does, in one query
+                $driver === null || throw AutoSyncConfigurationException::bulkDeleteWithoutRecords((string) $resource);
+
+                try {
+                    // the MongoDB builder returns the deleted count; a custom onDelete() handler may return anything
+                    $deleted = $action->getSelectedRecordsQuery()->delete();
+                    $action->reportBulkProcessingSuccessfulRecordsCount(is_int($deleted) ? $deleted : $action->getTotalSelectedRecordsCount());
+                } catch (Throwable $exception) {
+                    $action->reportCompleteBulkProcessingFailure();
+                    report($exception);
+                }
+
+                return;
             }
 
             $isFirstException = true;
