@@ -12,9 +12,11 @@ use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
 use MongoDB\BSON\ObjectId;
+use MongoDB\Driver\Exception\BulkWriteException;
 use OfflineAgency\FilamentMongoDB\AutoSync\MongoAutoSyncDriver;
 use OfflineAgency\FilamentMongoDB\AutoSync\PendingDeletion;
 use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
+use OfflineAgency\FilamentMongoDB\Exceptions\DeletionInProgressException;
 use OfflineAgency\FilamentMongoDB\Exceptions\IncompleteDeletionException;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\AutoSync\DatabasePerTenantResolver;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Article;
@@ -588,7 +590,7 @@ describe('ownership of a journal entry', function () {
             ->and(journal())->toBe([]);
     });
 
-    it('keeps one entry per record when processes journal it at the same time', function () {
+    it('lets one of several processes deleting the same record at the same time take its entry', function () {
         if (! function_exists('pcntl_fork')) {
             $this->markTestSkipped('needs pcntl to run concurrent processes');
         }
@@ -598,30 +600,102 @@ describe('ownership of a journal entry', function () {
             $articles[] = linkedArticle("Concurrent {$i}", [$this->news], $this->news, comments: 0);
         }
 
+        $outcomes = [];
         foreach ($articles as $article) {
-            // eight processes journal the same record, released together
+            // eight processes journal the same record, released together; each reports how it ended in its exit code
             $start = microtime(true) + 0.3;
             $children = [];
             for ($worker = 0; $worker < 8; $worker++) {
                 $pid = pcntl_fork();
                 if ($pid === 0) {
-                    DB::purge('mongodb');
-                    time_sleep_until($start);
-                    PendingDeletion::open($article, ArticleResource::class);
-                    // leave without PHPUnit's shutdown
-                    posix_kill(posix_getpid(), SIGKILL);
+                    $code = 1;
+                    try {
+                        DB::purge('mongodb');
+                        time_sleep_until($start);
+                        PendingDeletion::open($article, ArticleResource::class);
+                        $code = 0;
+                    } catch (DeletionInProgressException) {
+                        $code = 3;
+                    } finally {
+                        // leave at once, without running the rest of the suite or PHPUnit's shutdown
+                        pcntl_exec('/bin/sh', ['-c', "exit {$code}"]);
+                    }
                 }
                 $children[] = $pid;
             }
+            $codes = [];
             foreach ($children as $pid) {
                 pcntl_waitpid($pid, $status);
+                $codes[] = pcntl_wexitstatus($status);
             }
+            sort($codes);
+            $outcomes[] = $codes;
         }
         DB::purge('mongodb');
 
+        // one process took each entry, the others were refused before deleting anything
+        expect($outcomes)->toBe(array_fill(0, 5, [0, 3, 3, 3, 3, 3, 3, 3]));
         $entries = journal();
         expect($entries)->toHaveCount(5)
             ->and(array_map(fn (array $entry) => $entry['_id'], $entries))->toEqual(array_map(fn (Article $article) => ['model' => Article::class, 'key' => $article->getAttributes()['id']], $articles));
+    });
+
+    it('refuses a second deletion of a record while the first one runs, so a veto of the second cannot drop the first one\'s entry', function () {
+        $article = linkedArticle('Twice', [$this->news], $this->tech);
+        $second = null;
+        $calls = 0;
+        Article::deleting(function () use ($article, &$second, &$calls) {
+            if (++$calls > 1) {
+                return false; // the second deletion is vetoed
+            }
+            // the first deletion is paused after journaling: a second one of the same record starts
+            try {
+                $second = MongoAutoSyncDriver::forResource(ArticleResource::class)->delete(Article::query()->find($article->getKey()));
+            } catch (DeletionInProgressException $exception) {
+                $second = $exception->getMessage();
+            }
+        });
+        Comment::deleting(fn () => throw new RuntimeException('child delete failed'));
+
+        expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->delete($article))->toThrow(RuntimeException::class, 'child delete failed');
+
+        // the first deletion keeps its entry, with its failed cleanup
+        expect($second)->toBeString()->toContain('is refused: another deletion of this record')
+            ->and(rawDocument('articles', $article->getKey()))->toBeNull()
+            ->and(rawEntry())->toMatchArray(['status' => 'failed', 'error' => 'RuntimeException: child delete failed'])
+            ->and(traces($article)['comments'])->toBe(3);
+
+        restartApplication();
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('finished')->assertSuccessful();
+        expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+            ->and(journal())->toBe([]);
+    });
+
+    it('reports any other journal write error as it is, before deleting anything', function () {
+        $article = linkedArticle('Unwritable', [$this->news], $this->news);
+        // a collection validator that rejects every entry: a write error other than a duplicate key
+        DB::connection('mongodb')->getDatabase()->createCollection(PendingDeletion::COLLECTION, ['validator' => ['status' => ['$in' => ['never']]]]);
+
+        expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->delete($article))
+            ->toThrow(fn (BulkWriteException $exception) => expect($exception->getCode())->toBe(121));
+
+        expect(traces($article))->toBe(['article' => true, 'comments' => 3, 'copies' => ['news.articles', 'news.primary_articles']])
+            ->and(journal())->toBe([]);
+    });
+
+    it('reports a deletion refused by a running one as a failed record of a bulk deletion', function () {
+        $running = linkedArticle('Running', [$this->news], $this->news);
+        $other = linkedArticle('Free', [$this->tech], $this->tech);
+        PendingDeletion::open($running, ArticleResource::class);
+
+        livewire(ListArticles::class)
+            ->selectTableRecords([(string) $running->getKey(), (string) $other->getKey()])
+            ->callAction(TestAction::make('delete')->table()->bulk())
+            ->assertNotified(trans_choice('filament-actions::delete.multiple.notifications.deleted_partial.title', 1, ['count' => 1, 'total' => 2]));
+
+        expect(traces($running))->toBe(['article' => true, 'comments' => 3, 'copies' => ['news.articles', 'news.primary_articles']])
+            ->and(traces($other))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+            ->and(rawEntry())->toMatchArray(['key' => $running->getAttributes()['id'], 'status' => 'deleting']);
     });
 
     it('leaves no entry when the deletion that a resume met is vetoed', function () {

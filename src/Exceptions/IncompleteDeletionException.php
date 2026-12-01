@@ -19,19 +19,24 @@ final class IncompleteDeletionException extends RuntimeException
     {
         $left = [];
         foreach ($children as $relation => $keys) {
-            $left[] = sprintf('%s [%s]', $relation, implode(', ', array_map(self::label(...), $keys)));
+            $left[] = sprintf('%s [%s]', $relation, implode(', ', array_map(self::keyLabel(...), $keys)));
         }
 
         return new self(sprintf(
             'The deletion of %s [%s] is incomplete: the referenced children %s were not deleted (a deleting listener vetoed them). '
             .'Run php artisan filament-mongodb:resume-deletions once they can be deleted.',
             $model,
-            self::label($key),
+            self::keyLabel($key),
             implode('; ', $left),
         ));
     }
 
-    private static function label(mixed $key): string
+    /**
+     * A key as shown in messages: an integer as is, a string JSON-quoted, an ObjectId as its hexadecimal string.
+     *
+     * @internal
+     */
+    public static function keyLabel(mixed $key): string
     {
         return match (true) {
             is_int($key) => (string) $key,

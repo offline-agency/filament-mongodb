@@ -10,9 +10,11 @@ use Illuminate\Support\Facades\DB;
 use MongoDB\BSON\ObjectId;
 use MongoDB\BSON\UTCDateTime;
 use MongoDB\Collection;
+use MongoDB\Driver\Exception\BulkWriteException;
 use MongoDB\Laravel\Connection;
 use MongoDB\Operation\FindOneAndUpdate;
 use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
+use OfflineAgency\FilamentMongoDB\Exceptions\DeletionInProgressException;
 use OfflineAgency\FilamentMongoDB\Exceptions\IncompleteDeletionException;
 use OfflineAgency\MongoAutoSync\Context\SyncContext;
 use OfflineAgency\MongoAutoSync\Helpers\SyncHelper;
@@ -74,22 +76,36 @@ final class PendingDeletion
     }
 
     /**
-     * Journals the record before it is deleted.
+     * Journals the record before it is deleted. The entry is taken only when no other operation holds its lease:
+     * otherwise a second deletion of the same record could replace the first one's entry and then remove it (when
+     * it is vetoed), leaving nothing to finish the first one's cleanup.
      *
      * @param  class-string  $resource
+     *
+     * @throws DeletionInProgressException when another deletion of the record, or a resume of its entry, is running
      */
     public static function open(MDModel $record, string $resource): self
     {
         $pending = new self($record, $record->getConnectionName() ?? self::defaultConnection(), $resource);
-        $pending->journal('deleting');
+
+        try {
+            $pending->journal('deleting', ['$or' => [['lease_until' => null], ['lease_until' => ['$lte' => self::now()]]]]);
+        } catch (BulkWriteException $exception) {
+            // the entry exists and is leased: the upsert found no entry to update and the _id is taken
+            if ($exception->getCode() !== 11000) {
+                throw $exception;
+            }
+
+            throw DeletionInProgressException::of($record::class, self::key($record));
+        }
 
         return $pending;
     }
 
     /**
-     * The record is deleted: its cleanup starts. While the lease of this deletion holds, no resume took its entry;
-     * past half of it (the clocks of two servers may differ), the entry is journaled again, since a resume may
-     * have dropped it as "never deleted" while this deletion was paused before delete().
+     * The record is deleted: its cleanup starts. While the lease of this deletion holds, no resume and no other
+     * deletion took its entry; past half of it (the clocks of two servers may differ), the entry is journaled again,
+     * since another operation may have taken it, or removed it, while this deletion was paused before delete().
      */
     public function deleted(): void
     {
@@ -291,13 +307,15 @@ final class PendingDeletion
 
     /**
      * Writes the whole entry for this operation (creating it again if it was dropped), with a new lease.
+     *
+     * @param  array<string, mixed>  $condition  on the existing entry; when it does not match, the insert fails on the _id
      */
-    private function journal(string $status): void
+    private function journal(string $status, array $condition = []): void
     {
         $now = self::now();
 
         self::collection($this->connection)->updateOne(
-            ['_id' => self::identity($this->record)],
+            ['_id' => self::identity($this->record)] + $condition,
             [
                 '$set' => [
                     'model' => $this->record::class,
