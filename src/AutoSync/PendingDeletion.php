@@ -68,6 +68,9 @@ final class PendingDeletion
     /** the _id of the entry: the record's identity, or the ObjectId of an entry journaled by an earlier version */
     private readonly mixed $id;
 
+    /** whether open() took over an entry that an earlier operation left (its lease expired): see release() */
+    private bool $tookOver = false;
+
     private function __construct(private readonly MDModel $record, private readonly string $connection, private readonly string $resource, ?ObjectId $operation = null, mixed $id = null)
     {
         $this->operation = $operation ?? new ObjectId;
@@ -88,16 +91,11 @@ final class PendingDeletion
     {
         $pending = new self($record, $record->getConnectionName() ?? self::defaultConnection(), $resource);
 
-        try {
-            $pending->journal('deleting', ['$or' => [['lease_until' => null], ['lease_until' => ['$lte' => self::now()]]]]);
-        } catch (BulkWriteException $exception) {
-            // the entry exists and is leased: the upsert found no entry to update and the _id is taken
-            if ($exception->getCode() !== 11000) {
-                throw $exception;
-            }
-
+        $taken = $pending->journal('deleting', self::unleased());
+        if ($taken === null) {
             throw DeletionInProgressException::of($record::class, self::key($record));
         }
+        $pending->tookOver = $taken;
 
         return $pending;
     }
@@ -105,22 +103,35 @@ final class PendingDeletion
     /**
      * The record is deleted: its cleanup starts. While the lease of this deletion holds, no resume and no other
      * deletion took its entry; past half of it (the clocks of two servers may differ), the entry is journaled again,
-     * since another operation may have taken it, or removed it, while this deletion was paused before delete().
+     * since another operation may have taken it, or removed it, while this deletion was paused before delete(): the
+     * entry is taken back when it is still this deletion's, gone, or left by another operation whose lease expired.
+     * An operation that holds it keeps it; it finishes the same cleanup, and this deletion then neither closes nor
+     * fails the entry (finish() returns false).
      */
     public function deleted(): void
     {
         if (self::now()->toDateTime()->getTimestamp() - $this->leasedAt->toDateTime()->getTimestamp() >= intdiv(self::leaseSeconds(), 2)) {
-            $this->journal('cleaning');
+            $this->journal('cleaning', ['$or' => [['operation' => $this->operation], ...self::unleased()['$or']]]);
         }
     }
 
     /**
-     * The record was not deleted (vetoed, or a failure before the deletion): nothing to finish. Only an entry this
-     * operation still owns is removed.
+     * The record was not deleted (vetoed, or a failure before the deletion): nothing to finish. An entry this
+     * deletion created is removed; an entry it took over from an earlier operation is kept as "not deleted", since
+     * that operation may still delete the record and stop before its cleanup. Only an entry this operation still
+     * owns is changed.
+     */
+    public function release(): void
+    {
+        $this->tookOver ? $this->keepAsNotDeleted() : $this->discard();
+    }
+
+    /**
+     * Removes the entry, if this operation still owns it.
      *
      * @return bool false when another operation owns the entry
      */
-    public function discard(): bool
+    private function discard(): bool
     {
         return self::collection($this->connection)->deleteOne($this->owned())->getDeletedCount() === 1;
     }
@@ -306,34 +317,57 @@ final class PendingDeletion
     }
 
     /**
-     * Writes the whole entry for this operation (creating it again if it was dropped), with a new lease.
+     * The condition of an entry that no operation holds: no lease, or an expired one.
      *
-     * @param  array<string, mixed>  $condition  on the existing entry; when it does not match, the insert fails on the _id
+     * @return array{'$or': list<array<string, mixed>>}
      */
-    private function journal(string $status, array $condition = []): void
+    private static function unleased(): array
+    {
+        return ['$or' => [['lease_until' => null], ['lease_until' => ['$lte' => self::now()]]]];
+    }
+
+    /**
+     * Writes the whole entry for this operation (creating it if there is none), with a new lease, when the existing
+     * entry matches $condition.
+     *
+     * @param  array<string, mixed>  $condition  on the existing entry
+     * @return bool|null true when an existing entry was taken over, false when the entry was created, null when
+     *                   another operation holds it (the upsert found no entry to update, and the _id is taken)
+     */
+    private function journal(string $status, array $condition): ?bool
     {
         $now = self::now();
 
-        self::collection($this->connection)->updateOne(
-            ['_id' => self::identity($this->record)] + $condition,
-            [
-                '$set' => [
-                    'model' => $this->record::class,
-                    'key' => self::key($this->record),
-                    'operation' => $this->operation,
-                    'status' => $status,
-                    'lease_until' => self::leaseUntil(),
-                    'connection' => $this->connection,
-                    'context' => SyncContext::capture($this->record)->toArray(),
-                    'resource' => $this->resource,
-                    'attributes' => $this->record->getAttributes(),
-                    'error' => null,
-                    'updated_at' => $now,
+        try {
+            $result = self::collection($this->connection)->updateOne(
+                ['_id' => self::identity($this->record)] + $condition,
+                [
+                    '$set' => [
+                        'model' => $this->record::class,
+                        'key' => self::key($this->record),
+                        'operation' => $this->operation,
+                        'status' => $status,
+                        'lease_until' => self::leaseUntil(),
+                        'connection' => $this->connection,
+                        'context' => SyncContext::capture($this->record)->toArray(),
+                        'resource' => $this->resource,
+                        'attributes' => $this->record->getAttributes(),
+                        'error' => null,
+                        'updated_at' => $now,
+                    ],
+                    '$setOnInsert' => ['attempts' => 0, 'created_at' => $now],
                 ],
-                '$setOnInsert' => ['attempts' => 0, 'created_at' => $now],
-            ],
-            ['upsert' => true],
-        );
+                ['upsert' => true],
+            );
+        } catch (BulkWriteException $exception) {
+            if ($exception->getCode() !== 11000) {
+                throw $exception;
+            }
+
+            return null;
+        }
+
+        return $result->getUpsertedCount() === 0;
     }
 
     /**

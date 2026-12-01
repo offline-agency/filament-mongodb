@@ -177,7 +177,7 @@ final class MongoAutoSyncDriver
             $deleted = $record->delete() === true;
         } catch (Throwable $exception) {
             if (self::isStored($record)) {
-                $pending->discard();
+                $pending->release();
 
                 throw $exception;
             }
@@ -194,7 +194,7 @@ final class MongoAutoSyncDriver
         }
 
         if (! $deleted) {
-            $pending->discard();
+            $pending->release();
 
             return false;
         }

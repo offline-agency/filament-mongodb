@@ -671,6 +671,60 @@ describe('ownership of a journal entry', function () {
             ->and(journal())->toBe([]);
     });
 
+    it('leaves the entry to the operation that took it after the lease expired, so that its failed cleanup stays recoverable', function () {
+        $article = linkedArticle('Expired writer', [$this->news], $this->tech);
+        // A journals, then stays paused for longer than its lease, before delete()
+        $first = PendingDeletion::open($article, ArticleResource::class);
+        $this->travel(PendingDeletion::DEFAULT_LEASE_SECONDS + 1)->seconds();
+
+        $firstFinished = null;
+        $phase = 'second';
+        Comment::deleting(function () use ($article, $first, &$firstFinished, &$phase) {
+            if ($phase !== 'second') {
+                return null;
+            }
+            // B, a second deletion that took the expired entry, is inside its cleanup: A wakes up and goes on
+            $phase = 'first';
+            $article->delete();
+            $first->deleted();
+            $firstFinished = $first->finish(dispatchJobs: false);
+            // then B's cleanup fails
+            throw new RuntimeException('second cleanup failed');
+        });
+
+        expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->delete(Article::query()->find($article->getKey())))
+            ->toThrow(RuntimeException::class, 'second cleanup failed');
+
+        // A did not take the entry back from B, nor close it: B's failure is recorded in it
+        expect($firstFinished)->toBeFalse()
+            ->and(rawEntry())->toMatchArray(['status' => 'failed', 'error' => 'RuntimeException: second cleanup failed']);
+
+        restartApplication();
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('finished')->assertSuccessful();
+        expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+            ->and(journal())->toBe([]);
+    });
+
+    it('keeps the entry that a vetoed deletion took over, for the earlier deletion that may still delete the record', function () {
+        $article = linkedArticle('Vetoed takeover', [$this->news], $this->tech);
+        // A journals, then stays paused for longer than its lease, before delete()
+        PendingDeletion::open($article, ArticleResource::class);
+        $this->travel(PendingDeletion::DEFAULT_LEASE_SECONDS + 1)->seconds();
+
+        // B takes the expired entry and is vetoed
+        Article::deleting(fn () => false);
+        expect(MongoAutoSyncDriver::forResource(ArticleResource::class)->delete(Article::query()->find($article->getKey())))->toBeFalse()
+            ->and(rawEntry())->toMatchArray(['status' => 'not deleted', 'lease_until' => null]);
+
+        // A wakes up, deletes the record and stops before journaling it again
+        restartApplication();
+        $article->delete();
+
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('finished')->assertSuccessful();
+        expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+            ->and(journal())->toBe([]);
+    });
+
     it('reports any other journal write error as it is, before deleting anything', function () {
         $article = linkedArticle('Unwritable', [$this->news], $this->news);
         // a collection validator that rejects every entry: a write error other than a duplicate key
