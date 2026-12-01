@@ -16,7 +16,7 @@ The package is tested against exactly one combination. The CI runs it on every p
 | Filament | 5.12.1 (lock and declared minimum), latest 5.x (standard consumer) |
 | Livewire | 4.4.10 |
 | mongodb/laravel-mongodb | 5.12.2, `ext-mongodb` 2.5 |
-| offline-agency/laravel-mongo-auto-sync | `dev-develop` at `4083c96f5c64193189405c8d8110790a7364f3de` (the typed integer keys fix, on its `fix/typed-integer-ids` branch until it is merged into `develop`) |
+| offline-agency/laravel-mongo-auto-sync | `dev-develop#4083c96f5c64193189405c8d8110790a7364f3de` (the typed integer keys fix of [laravel-mongo-auto-sync#102](https://github.com/offline-agency/laravel-mongo-auto-sync/pull/102), not yet in `develop`) |
 | MongoDB server | 8.0 |
 
 Composer requires `filament/filament: ^5.12.1`. Every earlier 5.x release is affected by the Filament security advisories of 28 November 2026 (among them a mounted action authorization bypass), and Composer refuses to install those releases by default. The standard consumer runs on 5.12.1 and on the latest 5.x release, and checks that 5.12.0 is rejected by the constraint itself.
@@ -31,13 +31,13 @@ composer require offline-agency/filament-mongodb
 
 The service provider is discovered automatically.
 
-For the sync path, also install Auto Sync. It has no stable release with this API yet, so require its `develop` branch explicitly. A root requirement with an explicit `dev-` version is allowed under `"minimum-stability": "stable"`.
+For the sync path, also install Auto Sync. It has no stable release with this API yet, so require its `develop` branch explicitly, pinned to the tested commit. A root requirement with an explicit `dev-` version is allowed under `"minimum-stability": "stable"`.
 
 ```bash
-composer require offline-agency/laravel-mongo-auto-sync:dev-develop
+composer require "offline-agency/laravel-mongo-auto-sync:dev-develop#4083c96f5c64193189405c8d8110790a7364f3de"
 ```
 
-To reproduce a tested state, pin the commit from the release notes, for example `dev-develop#4083c96f5c64193189405c8d8110790a7364f3de`. Integer keys (below) need that commit or a later one: an earlier Auto Sync refuses an integer `ref_id` before writing.
+That commit keeps the BSON type of integer keys ([laravel-mongo-auto-sync#102](https://github.com/offline-agency/laravel-mongo-auto-sync/pull/102)). Until it is merged, a plain `dev-develop` does not contain it: string and `ObjectId` keys work, but Auto Sync refuses an integer `ref_id` before writing, and does not sync records or targets with integer keys. Once it is merged, `dev-develop` (or a later commit from the release notes) is enough.
 
 ### Panel registration
 
@@ -235,24 +235,26 @@ The traits override only `handleRecordCreation()` and `handleRecordUpdate()`. Th
   A `deleted` listener that throws after the record was deleted does not stop the cleanup: the copies and children are removed, then the exception is rethrown. A soft-deleted record (`SoftDeletes`) is deleted once.
 
   Soft deletes are covered only by this deletion test. Restore and force-delete actions are refused on synchronised Resources.
-- **Recovering an incomplete delete.** Deleting the record is irreversible, and the cleanup after it can still fail (a child's listener, the queue in background mode, the server, a stopped process). Before `delete()`, the bridge writes an entry to the `filament_mongodb_pending_deletions` collection of the record's own MongoDB connection: model class, key, connection, Resource, stored attributes, `status` (`deleting`, `cleaning`, `resuming` or `failed`; `pending` for an entry written by an earlier version), `error`, `attempts`, the `operation` that owns it with its `lease_until`, `created_at` and `updated_at`. The entry is removed when the cleanup completes. An entry that remains is a deletion to finish:
+- **Recovering an incomplete delete.** Deleting the record is irreversible, and the cleanup after it can still fail (a child's listener, the queue in background mode, the server, a stopped process). Before `delete()`, the bridge writes an entry to the `filament_mongodb_pending_deletions` collection of the record's own MongoDB connection: model class, key, connection, Resource, stored attributes, `status` (`deleting`, `cleaning`, `resuming`, `failed` or `not deleted`; `pending` for an entry written by an earlier version), `error`, `attempts`, the `operation` that owns it with its `lease_until`, `created_at` and `updated_at`. The entry is removed when the cleanup completes. An entry that remains is a deletion to finish:
 
   ```bash
   php artisan filament-mongodb:resume-deletions --dry-run            # list: Model [key] (status, attempts: N) — error
   php artisan filament-mongodb:resume-deletions                      # finish them, oldest first
   php artisan filament-mongodb:resume-deletions --connection=tenant  # another MongoDB connection
   php artisan filament-mongodb:resume-deletions --tenant=acme --tenant=globex  # Auto Sync context_resolver: each tenant's database
+  php artisan filament-mongodb:resume-deletions --forget-not-deleted # also drop the entries kept as `not deleted`
   ```
 
   With an Auto Sync `context_resolver` (a database per tenant behind one connection name), the entry is written in the tenant's database with the context Auto Sync captures for its jobs (connection, database, tenant), and it is resumed inside that context. The command reads only the databases it is pointed at: without `--tenant` it warns that other tenants are not read.
 
   - Ownership. Each entry is owned by one operation at a time, the deletion that wrote it or the resume that claimed it, for a lease of `filament-mongodb.deletion_lease_seconds` (600 by default; set it in `config/filament-mongodb.php` above the longest deletion you expect, cleanup included). A resume claims an entry with one conditional update, only if the entry is still the one it listed and its lease has expired; otherwise it reports `in progress` (a deletion or another resume is running) or `changed, skipped` (another worker took or finished it). A deletion or resume only closes, or marks as failed, an entry it still owns, so a late worker cannot close a newer operation's entry (it reports `finished, taken over`). Several workers can therefore run the command at the same time. An entry written by an earlier version has no lease and is claimed at once.
-  - `deleting`, `cleaning` or `resuming` with no error, past its lease: the process stopped between the journal and the end of the cleanup. If the record is still stored, it was never deleted and the entry is dropped (`not deleted`); delete it again from the panel if you still want it gone. A stored record alone is not taken as proof: until the lease expires, the deletion may still be about to delete it. A deletion paused for longer than its lease, whose entry a resume dropped meanwhile, writes the entry again once it has deleted the record (whenever more than half of its lease has elapsed), before its cleanup. The only gap left is a deletion that stays paused for longer than its lease before `delete()` and then stops between `delete()` and that write; choose the lease accordingly.
+  - Identity. The entry's `_id` is the record's class and stored key, with the key's BSON type, so MongoDB's unique `_id` index keeps a single entry per record even when several processes delete the same record at once; an `ObjectId` and its hexadecimal string, or `123` and `"123"`, get separate entries. An entry written by an earlier version keeps its `ObjectId` `_id` and is resumed by it.
+  - `deleting`, `cleaning` or `resuming` with no error, past its lease: the process stopped between the journal and the end of the cleanup. If the record is gone, the cleanup runs again. If it is still stored, it was not deleted, and the entry is kept as `not deleted`, without a lease: a stored record is not proof that the deletion will never happen, since a deletion paused for longer than its lease may still delete it, and stop before its cleanup. Later runs read the record and write nothing while it is stored. Once it is gone, they finish the cleanup. Deleting the record again from the panel replaces the entry. Delete it again if you still want it gone, or run the command with `--forget-not-deleted` to drop these entries, once no deletion of these records can still be paused. A deletion that has deleted its record after more than half of its lease also writes its entry again, as `cleaning`, before its cleanup.
   - `failed`: the cleanup threw; `error` holds the exception class and message. Fix the cause (for example start the queue), then resume.
   - Background mode: once the `SyncTargetJob` removals are dispatched, the entry is complete. A job that fails later is in Laravel's failed jobs (`php artisan queue:failed`) and is finished with `php artisan queue:retry`. This needs durable failed-job storage (`queue.failed.driver` other than `null`); the command warns when background sync is on without it, because such a job is then lost. The job reloads the source, so for a deleted record it only removes the copies, and a duplicate retry changes nothing. A dispatch that fails keeps the entry as `failed`.
   - Resuming rebuilds the record from the journaled attributes, so it works after a restart and with the record gone. It runs `destroyWithSync()` again and, in background mode, dispatches the `SyncTargetJob` removals again. Both are idempotent: Auto Sync removes only the copies and children that still reference the record, and a job for a deleted source only removes copies. A failure keeps the entry, with the new error, and the command exits non-zero. Schedule it (for example hourly) or run it after an incident.
   - An incomplete deletion (a vetoed child) is resumed like any other failure: while the veto holds, the resume fails again with the same error; once it is lifted, the resume deletes the child and closes the entry.
-  - Cost: one upsert before and one delete after every synchronised deletion, one more upsert when the deletion took more than half of its lease, and one read per `HasMany` / `HasOne` relationship whose children are deleted with the record (the check that none is left). See the benchmark.
+  - Cost: one upsert before and one delete after every synchronised deletion, one more upsert when the deletion took more than half of its lease, one upsert when a resume keeps an entry as `not deleted`, and one read per `HasMany` / `HasOne` relationship whose children are deleted with the record (the check that none is left). See the benchmark.
 - **Tenancy.**
   - With a `BelongsTo` ownership, Filament's own `creating` observer keeps it and the tenant scope applies to the edit and delete lookups.
   - Any other ownership (for example `BelongsToMany`) is refused before the first write.

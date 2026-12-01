@@ -185,7 +185,7 @@ it('finishes the background removals when the queue cannot dispatch them', funct
     expect(traces($article)['copies'])->toBe([]);
 });
 
-it('drops the entry of a record the process never deleted, once the lease of that deletion has expired', function () {
+it('keeps the entry of a record the process never deleted as not deleted, and forgets it only on request', function () {
     $article = linkedArticle('Stopped', [$this->news], $this->news);
     // the process stopped after journaling, before delete()
     PendingDeletion::open($article, ArticleResource::class);
@@ -199,7 +199,17 @@ it('drops the entry of a record the process never deleted, once the lease of tha
     $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('not deleted')->assertSuccessful();
 
     expect(traces($article))->toBe(['article' => true, 'comments' => 3, 'copies' => ['news.articles', 'news.primary_articles']])
-        ->and(journal())->toBe([]);
+        ->and(rawEntry())->toMatchArray(['status' => 'not deleted', 'lease_until' => null, 'attempts' => 1]);
+
+    // later runs read the record and write nothing while it is stored
+    $kept = rawEntry();
+    $this->travel(1)->hours();
+    $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('not deleted')->assertSuccessful();
+    expect(rawEntry())->toEqual($kept);
+
+    $this->artisan('filament-mongodb:resume-deletions', ['--forget-not-deleted' => true])->expectsOutputToContain('forgotten')->assertSuccessful();
+    expect(journal())->toBe([])
+        ->and(traces($article))->toBe(['article' => true, 'comments' => 3, 'copies' => ['news.articles', 'news.primary_articles']]);
 });
 
 it('leaves no journal entry for a vetoed, refused, completed or soft deletion', function () {
@@ -415,7 +425,7 @@ describe('ownership of a journal entry', function () {
             // the writer stays paused for longer than its lease: the resume takes the stored record as never deleted
             test()->travel(PendingDeletion::DEFAULT_LEASE_SECONDS + 1)->seconds();
             $during = resumeElsewhere();
-            expect(journal())->toBe([]);
+            expect(rawEntry()['status'])->toBe('not deleted');
         });
         Comment::deleting(fn () => throw new RuntimeException('child delete failed'));
 
@@ -517,7 +527,7 @@ describe('ownership of a journal entry', function () {
         expect(resumeElsewhere())->toContain('in progress');
         $this->travel(2)->seconds();
         expect(resumeElsewhere())->toContain('not deleted')
-            ->and(journal())->toBe([]);
+            ->and(rawEntry()['status'])->toBe('not deleted');
     });
 
     it('resumes the entries journaled before operations and leases existed', function () {
@@ -536,7 +546,82 @@ describe('ownership of a journal entry', function () {
 
         expect(traces($stored))->toBe(['article' => true, 'comments' => 3, 'copies' => ['news.articles', 'news.primary_articles']])
             ->and(traces($deleted))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+            // the entry of the stored record keeps its ObjectId _id
+            ->and(rawEntry())->toMatchArray(['key' => $stored->getAttributes()['id'], 'status' => 'not deleted'])
+            ->and(rawEntry()['_id'])->toBeInstanceOf(ObjectId::class);
+
+        // deleted from the panel now, the record gets an entry of its own; the old one is finished once it is gone
+        MongoAutoSyncDriver::forResource(ArticleResource::class)->delete(Article::query()->find($stored->getKey()));
+        expect(journal())->toHaveCount(1);
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('finished')->assertSuccessful();
+        expect(journal())->toBe([])
+            ->and(traces($stored))->toBe(['article' => false, 'comments' => 0, 'copies' => []]);
+    });
+
+    it('keeps a recoverable entry when a deletion paused past its lease deletes its record and stops before journaling it again', function () {
+        $article = linkedArticle('Paused writer', [$this->news], $this->tech);
+        // the writer journals, then stays paused for longer than its lease, before delete()
+        $pending = PendingDeletion::open($article, ArticleResource::class);
+        $this->travel(PendingDeletion::DEFAULT_LEASE_SECONDS + 1)->seconds();
+        expect(resumeElsewhere())->toContain('not deleted')
+            ->and(rawEntry()['status'])->toBe('not deleted');
+
+        // it wakes up, deletes the record and stops between delete() and deleted()
+        $article->delete();
+        unset($pending);
+
+        restartApplication();
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('finished')->assertSuccessful();
+        expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
             ->and(journal())->toBe([]);
+    });
+
+    it('closes the kept entry of a record that is deleted again from the panel', function () {
+        $article = linkedArticle('Deleted again', [$this->news], $this->news);
+        PendingDeletion::open($article, ArticleResource::class);
+        $this->travel(PendingDeletion::DEFAULT_LEASE_SECONDS + 1)->seconds();
+        expect(resumeElsewhere())->toContain('not deleted');
+
+        livewire(EditArticle::class, ['record' => (string) $article->getKey()])->callAction('delete');
+
+        expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+            ->and(journal())->toBe([]);
+    });
+
+    it('keeps one entry per record when processes journal it at the same time', function () {
+        if (! function_exists('pcntl_fork')) {
+            $this->markTestSkipped('needs pcntl to run concurrent processes');
+        }
+
+        $articles = [];
+        for ($i = 1; $i <= 5; $i++) {
+            $articles[] = linkedArticle("Concurrent {$i}", [$this->news], $this->news, comments: 0);
+        }
+
+        foreach ($articles as $article) {
+            // eight processes journal the same record, released together
+            $start = microtime(true) + 0.3;
+            $children = [];
+            for ($worker = 0; $worker < 8; $worker++) {
+                $pid = pcntl_fork();
+                if ($pid === 0) {
+                    DB::purge('mongodb');
+                    time_sleep_until($start);
+                    PendingDeletion::open($article, ArticleResource::class);
+                    // leave without PHPUnit's shutdown
+                    posix_kill(posix_getpid(), SIGKILL);
+                }
+                $children[] = $pid;
+            }
+            foreach ($children as $pid) {
+                pcntl_waitpid($pid, $status);
+            }
+        }
+        DB::purge('mongodb');
+
+        $entries = journal();
+        expect($entries)->toHaveCount(5)
+            ->and(array_map(fn (array $entry) => $entry['_id'], $entries))->toEqual(array_map(fn (Article $article) => ['model' => Article::class, 'key' => $article->getAttributes()['id']], $articles));
     });
 
     it('leaves no entry when the deletion that a resume met is vetoed', function () {

@@ -34,9 +34,16 @@ use Throwable;
  * lease (filament-mongodb.deletion_lease_seconds, 600 by default). A resume claims an entry atomically, only when
  * the entry is still the one it listed and its lease has expired, so it never works on an entry that a running
  * deletion or another resume owns; an operation only closes or fails the entry while it still owns it, so a late
- * operation never closes a newer one. A record that is still stored is therefore only taken as "never deleted"
- * once the deletion that journaled it has stopped writing for a whole lease. A deletion that deletes its record
- * after its lease expired journals it again before its cleanup.
+ * operation never closes a newer one. A record that is still stored is therefore only taken as "not deleted"
+ * once the deletion that journaled it has stopped writing for a whole lease, and even then its entry is kept (with
+ * that status and no lease): a deletion paused for longer than its lease may still delete the record, and stop
+ * before its cleanup. Such an entry is finished once the record is gone, replaced when the record is deleted again,
+ * and only dropped on request (resume-deletions --forget-not-deleted). A deletion that deletes its record after its
+ * lease expired journals it again before its cleanup.
+ *
+ * Identity: an entry's _id is the record's class and stored key (with its BSON type), so the unique _id index
+ * keeps one entry per record, also when two processes journal it at the same time. Entries journaled by earlier
+ * versions have an ObjectId _id; they are resumed by that _id.
  *
  * With an Auto Sync context_resolver (a database per tenant), the entry is written in the tenant's database and
  * carries the context Auto Sync captures for its jobs (connection, database, tenant); resume() runs inside it.
@@ -56,10 +63,14 @@ final class PendingDeletion
 
     private readonly UTCDateTime $leasedAt;
 
-    private function __construct(private readonly MDModel $record, private readonly string $connection, private readonly string $resource, ?ObjectId $operation = null)
+    /** the _id of the entry: the record's identity, or the ObjectId of an entry journaled by an earlier version */
+    private readonly mixed $id;
+
+    private function __construct(private readonly MDModel $record, private readonly string $connection, private readonly string $resource, ?ObjectId $operation = null, mixed $id = null)
     {
         $this->operation = $operation ?? new ObjectId;
         $this->leasedAt = self::now();
+        $this->id = $id ?? self::identity($record);
     }
 
     /**
@@ -96,6 +107,17 @@ final class PendingDeletion
     public function discard(): bool
     {
         return self::collection($this->connection)->deleteOne($this->owned())->getDeletedCount() === 1;
+    }
+
+    /**
+     * The record is still stored after the lease of its deletion: the entry stays, without a lease, as "not deleted".
+     */
+    private function keepAsNotDeleted(): void
+    {
+        self::collection($this->connection)->updateOne(
+            $this->owned(),
+            ['$set' => ['status' => 'not deleted', 'lease_until' => null, 'updated_at' => self::now()]],
+        );
     }
 
     /**
@@ -149,29 +171,30 @@ final class PendingDeletion
     }
 
     /**
-     * Finishes one journal entry, once claimed: a record that is still stored was never deleted (the deletion
-     * stopped before delete() and its lease expired), its entry is dropped; otherwise its cleanup runs again from
-     * the journaled attributes. An entry that another operation owns, or that changed since it was listed, is
-     * left to that operation.
+     * Finishes one journal entry, once claimed: a record that is still stored was not deleted (the deletion
+     * stopped before delete() and its lease expired), its entry is kept as "not deleted", or dropped with $forget;
+     * otherwise its cleanup runs again from the journaled attributes. An entry that another operation owns, or that
+     * changed since it was listed, is left to that operation.
      *
      * @param  array<string, mixed>  $entry  an entry of pending()
-     * @return 'finished'|'not deleted'|'in progress'|'changed, skipped'|'finished, taken over'
+     * @param  bool  $forget  drop the entry of a record that is still stored
+     * @return 'finished'|'not deleted'|'forgotten'|'in progress'|'changed, skipped'|'finished, taken over'
      *
      * @throws Throwable the cleanup failure (the entry stays, with the error)
      */
-    public static function resume(array $entry): string
+    public static function resume(array $entry, bool $forget = false): string
     {
         $context = $entry['context'] ?? null;
 
         // the context of the deletion (its database, its tenant), checked against the connection as Auto Sync does
-        return is_array($context) ? SyncContext::fromArray($context)->run(static fn (): string => self::resumeHere($entry)) : self::resumeHere($entry);
+        return is_array($context) ? SyncContext::fromArray($context)->run(static fn (): string => self::resumeHere($entry, $forget)) : self::resumeHere($entry, $forget);
     }
 
     /**
      * @param  array<string, mixed>  $entry
-     * @return 'finished'|'not deleted'|'in progress'|'changed, skipped'|'finished, taken over'
+     * @return 'finished'|'not deleted'|'forgotten'|'in progress'|'changed, skipped'|'finished, taken over'
      */
-    private static function resumeHere(array $entry): string
+    private static function resumeHere(array $entry, bool $forget): string
     {
         $class = $entry['model'];
         if (! is_string($class) || ! is_subclass_of($class, MDModel::class)) {
@@ -179,6 +202,12 @@ final class PendingDeletion
         }
 
         $connection = is_string($entry['connection'] ?? null) ? $entry['connection'] : self::defaultConnection();
+
+        // an entry already found "not deleted" whose record is still stored: nothing to write
+        if (! $forget && ($entry['status'] ?? null) === 'not deleted' && MongoAutoSyncDriver::isStored(self::rebuild($class, $connection, $entry))) {
+            return 'not deleted';
+        }
+
         $operation = new ObjectId;
         $claimed = self::claim($connection, $entry, $operation);
 
@@ -188,23 +217,40 @@ final class PendingDeletion
             return is_array($current) && self::leased($current) ? 'in progress' : 'changed, skipped';
         }
 
-        /** @var array<string, mixed> $attributes */
-        $attributes = is_array($claimed['attributes'] ?? null) ? $claimed['attributes'] : [];
-
-        /** @var MDModel $record */
-        $record = new $class;
-        $record->setConnection($connection);
-        $record->setRawAttributes($attributes, sync: true);
-
-        $pending = new self($record, $connection, is_string($claimed['resource'] ?? null) ? $claimed['resource'] : '', $operation);
+        $record = self::rebuild($class, $connection, $claimed);
+        $pending = new self($record, $connection, is_string($claimed['resource'] ?? null) ? $claimed['resource'] : '', $operation, $claimed['_id'] ?? null);
 
         if (MongoAutoSyncDriver::isStored($record)) {
-            $pending->discard();
+            if ($forget) {
+                $pending->discard();
+
+                return 'forgotten';
+            }
+
+            $pending->keepAsNotDeleted();
 
             return 'not deleted';
         }
 
         return $pending->finish(dispatchJobs: true) ? 'finished' : 'finished, taken over';
+    }
+
+    /**
+     * The record of an entry, from its journaled attributes.
+     *
+     * @param  class-string<MDModel>  $class
+     * @param  array<string, mixed>  $entry
+     */
+    private static function rebuild(string $class, string $connection, array $entry): MDModel
+    {
+        /** @var array<string, mixed> $attributes */
+        $attributes = is_array($entry['attributes'] ?? null) ? $entry['attributes'] : [];
+
+        $record = new $class;
+        $record->setConnection($connection);
+        $record->setRawAttributes($attributes, sync: true);
+
+        return $record;
     }
 
     /**
@@ -251,9 +297,11 @@ final class PendingDeletion
         $now = self::now();
 
         self::collection($this->connection)->updateOne(
-            self::filter($this->record),
+            ['_id' => self::identity($this->record)],
             [
                 '$set' => [
+                    'model' => $this->record::class,
+                    'key' => self::key($this->record),
                     'operation' => $this->operation,
                     'status' => $status,
                     'lease_until' => self::leaseUntil(),
@@ -321,9 +369,12 @@ final class PendingDeletion
     }
 
     /**
-     * @return array<string, mixed>
+     * The _id of a record's entry: its class and its stored key, with the key's BSON type (an ObjectId and its
+     * hexadecimal string, or 123 and "123", are different records and must not share an entry).
+     *
+     * @return array{model: class-string<MDModel>, key: mixed}
      */
-    private static function filter(MDModel $record): array
+    private static function identity(MDModel $record): array
     {
         return ['model' => $record::class, 'key' => self::key($record)];
     }
@@ -333,7 +384,7 @@ final class PendingDeletion
      */
     private function owned(): array
     {
-        return self::filter($this->record) + ['operation' => $this->operation];
+        return ['_id' => $this->id, 'operation' => $this->operation];
     }
 
     private static function now(): UTCDateTime

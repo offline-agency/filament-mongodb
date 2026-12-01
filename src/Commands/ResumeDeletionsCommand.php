@@ -17,7 +17,8 @@ final class ResumeDeletionsCommand extends Command
     protected $signature = 'filament-mongodb:resume-deletions
         {--connection= : The MongoDB connection of the journal (default: the default connection)}
         {--tenant=* : With an Auto Sync context_resolver, the tenants whose databases hold journals (repeatable)}
-        {--dry-run : List the pending deletions without finishing them}';
+        {--dry-run : List the pending deletions without finishing them}
+        {--forget-not-deleted : Drop the entries of records that are still stored, instead of keeping them as "not deleted" (only when no deletion of them may still be paused)}';
 
     protected $description = 'Finish the synchronised deletions whose cleanup of children or target copies did not complete';
 
@@ -85,7 +86,7 @@ final class ResumeDeletionsCommand extends Command
             }
 
             try {
-                $this->components->twoColumnDetail($label, PendingDeletion::resume($entry));
+                $this->components->twoColumnDetail($label, PendingDeletion::resume($entry, forget: (bool) $this->option('forget-not-deleted')));
             } catch (Throwable $exception) {
                 $failed++;
                 $this->components->twoColumnDetail($label, '<fg=red>failed</>: '.$exception->getMessage());
