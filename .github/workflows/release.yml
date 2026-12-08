@@ -1,6 +1,6 @@
 name: Release
 
-# A merged pull request into main becomes vMAJOR.MINOR.PATCH, in merge order (see README, "Releases").
+# A merged pull request into main becomes vMAJOR.MINOR.PATCH, in merge order (see docs/releases.md).
 on:
   push:
     branches: [main]
