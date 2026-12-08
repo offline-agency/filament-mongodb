@@ -1,13 +1,30 @@
 name: Release
 
-# A merged pull request into main becomes vMAJOR.MINOR.PATCH (see README, "Releases").
+# A merged pull request into main becomes vMAJOR.MINOR.PATCH, in merge order (see README, "Releases").
 on:
-  pull_request:
+  push:
+    branches: [main]
+  # A single push may introduce multiple PR merge commits. The push validates its tip;
+  # closed events also validate accepted merges below that tip.
+  pull_request_target:
     types: [closed]
     branches: [main]
+  # recovery: run CI for a merge whose event was missed (sha), or only reconcile (no sha); dry_run lists the plan
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Merge commit to run CI on and record (empty = only reconcile)
+        type: string
+        required: false
+      supersede:
+        description: Never release this sha (its CI failure is fixed by a later merge); no CI runs
+        type: boolean
+        default: false
+      dry_run:
+        description: List what would be released without writing
+        type: boolean
+        default: false
 
-# No workflow-level `concurrency`: it would cancel queued runs. Concurrent releases are serialised by the atomic
-# tag creation in scripts/release/release.php.
 permissions:
   contents: read
 
@@ -19,54 +36,122 @@ defaults:
 jobs:
   plan:
     name: Plan
-    if: github.event.pull_request.merged == true
+    if: github.event_name != 'pull_request_target' || github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     outputs:
       release: ${{ steps.plan.outputs.release }}
-      bump: ${{ steps.plan.outputs.bump }}
       sha: ${{ steps.plan.outputs.sha }}
+      supersede: ${{ steps.plan.outputs.release == 'true' && inputs.supersede == true }}
     steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-      - uses: shivammathur/setup-php@v2
-        with:
-          php-version: '8.5'
-          coverage: none
       - id: plan
-        run: php scripts/release/release.php plan --event "$GITHUB_EVENT_PATH" | tee -a "$GITHUB_OUTPUT"
+        env:
+          DISPATCH_SHA: ${{ inputs.sha }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha="$GITHUB_SHA"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            sha="$DISPATCH_SHA"
+          elif [ "$GITHUB_EVENT_NAME" = pull_request_target ]; then
+            main_tip=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+            sha="$MERGE_SHA"
+            if [ "$sha" = "$main_tip" ]; then sha=""; fi
+          fi
+          if [ -n "$sha" ]; then
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+            printf 'release=true\nsha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+          else
+            echo 'release=false' >> "$GITHUB_OUTPUT"
+          fi
 
   ci:
     name: CI on the merge commit
     needs: plan
-    if: needs.plan.outputs.release == 'true'
+    if: needs.plan.outputs.release == 'true' && needs.plan.outputs.supersede != 'true'
     uses: ./.github/workflows/ci.yml
     with:
       ref: ${{ needs.plan.outputs.sha }}
 
-  publish:
-    name: Tag and release
+  record:
+    name: Record the CI result
     needs: [plan, ci]
-    if: needs.plan.outputs.release == 'true' && needs.ci.result == 'success'
+    if: always() && needs.plan.outputs.release == 'true' && inputs.dry_run != true
     runs-on: ubuntu-latest
-    # the only job allowed to write; a pull request from a fork gets a read-only token here (see README)
+    # writes the release/ci commit status of the merge commit only
     permissions:
-      contents: write
+      contents: read
+      statuses: write
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ needs.plan.outputs.sha }}
+          ref: main
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.5'
           coverage: none
-      - name: Manifest and notes (pull request fields are read from the event file, as data)
-        run: |
-          php scripts/release/release.php manifest --lock composer.lock --out "$RUNNER_TEMP/manifest.json"
-          php scripts/release/release.php notes --event "$GITHUB_EVENT_PATH" --manifest "$RUNNER_TEMP/manifest.json" --out "$RUNNER_TEMP/notes.md"
-      - name: Publish
-        env:
+      - env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SHA: ${{ needs.plan.outputs.sha }}
-          BUMP: ${{ needs.plan.outputs.bump }}
-        run: php scripts/release/release.php publish --sha "$SHA" --bump "$BUMP" --notes "$RUNNER_TEMP/notes.md" --asset "$RUNNER_TEMP/manifest.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          RESULT: ${{ needs.plan.outputs.supersede == 'true' && 'superseded' || needs.ci.result }}
+        run: php scripts/release/release.php record --sha "$SHA" --result "$RESULT"
+
+  publish:
+    name: Tag and release in merge order
+    needs: [plan, record]
+    if: always() && needs.plan.result == 'success' && (github.event_name != 'pull_request_target' || needs.plan.outputs.release == 'true') && (needs.record.result == 'success' || needs.record.result == 'skipped')
+    runs-on: ubuntu-latest
+    # one publisher at a time; a newer run that replaces a pending one reconciles its merges too. A dry run has its
+    # own group: it writes nothing, so it must never replace a pending publisher
+    concurrency:
+      group: ${{ inputs.dry_run == true && 'release-dry-run' || 'release-publish' }}
+      cancel-in-progress: false
+    # the only job allowed to create tags and releases
+    permissions:
+      contents: write
+      pull-requests: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          # ancestry needs the full history
+          fetch-depth: 0
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          coverage: none
+      - name: Reconcile earlier merges and select the release for this push
+        id: prepare
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          git fetch --no-tags origin main
+          flags=()
+          if [ "$DRY_RUN" = true ]; then flags+=(--dry-run); fi
+          if [ "$GITHUB_EVENT_NAME" = push ]; then flags+=(--handoff-sha "$GITHUB_SHA"); fi
+          plan=$(mktemp)
+          php scripts/release/release.php reconcile --history .git --main origin/main "${flags[@]}" | tee -a "$GITHUB_STEP_SUMMARY" "$plan"
+          sed -n '/^action_tag=v[0-9.]*$/p' "$plan" >> "$GITHUB_OUTPUT"
+
+      - name: Reserve the PR version on the tested commit
+        if: steps.prepare.outputs.action_tag != ''
+        env:
+          RELEASE_TAG: ${{ steps.prepare.outputs.action_tag }}
+        run: bash scripts/release/reserve.sh
+
+      - name: Publish with Offline Agency Conventional Release
+        id: publish
+        if: steps.prepare.outputs.action_tag != ''
+        uses: offline-agency/conventional-release-action@ec74df5287edba2bd42e4a1f058948db4168bc2d # v1.0.0
+
+      - name: Complete release notes and manifest and continue in merge order
+        if: steps.prepare.outputs.action_tag != ''
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED_TAG: ${{ steps.prepare.outputs.action_tag }}
+          PUBLISHED_TAG: ${{ steps.publish.outputs.tag }}
+          ACTION_RESULT: ${{ steps.publish.outputs.result }}
+        run: |
+          [[ "$EXPECTED_TAG" == "$PUBLISHED_TAG" && ( "$ACTION_RESULT" == released || "$ACTION_RESULT" == already-released ) ]]
+          php scripts/release/release.php reconcile --history .git --main origin/main | tee -a "$GITHUB_STEP_SUMMARY"

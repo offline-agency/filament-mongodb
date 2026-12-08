@@ -18,6 +18,9 @@ class NoteResource extends Resource
 {
     protected static ?string $model = Note::class;
 
+    /** Whether the conditionally visible `tag` column is shown (and therefore searched). */
+    public static bool $showTag = false;
+
     public static function form(Schema $schema): Schema
     {
         return $schema->components([TextInput::make('title')->required(), TextInput::make('body')]);
@@ -26,7 +29,13 @@ class NoteResource extends Resource
     public static function table(Table $table): Table
     {
         return $table
-            ->columns([TextColumn::make('title')->searchable()->sortable()])
+            ->columns([
+                TextColumn::make('title')->searchable()->sortable(),
+                // hidden: never searched
+                TextColumn::make('body')->searchable()->hidden(),
+                // searched only while visible
+                TextColumn::make('tag')->searchable()->visible(fn (): bool => static::$showTag),
+            ])
             ->searchUsing(MongoSearch::using())
             ->recordActions([EditAction::make(), DeleteAction::make()]);
     }

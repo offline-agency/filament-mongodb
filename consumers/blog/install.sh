@@ -5,7 +5,8 @@
 #   consumers/blog/install.sh <work-dir> [blog-ref]
 #
 # Environment: PHP (default php), COMPOSER (default composer), BLOG_REPOSITORY,
-#   TELESCOPE=installed|absent (default installed): laravel/telescope as a dev dependency of the blog, or not at all.
+#   TELESCOPE=installed|absent (default installed): laravel/telescope as a dev dependency of the blog, or not at all,
+#   AUTO_SYNC (default: the tested commit documented in the README): the Auto Sync version required by the blog.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 work="$1"
@@ -31,7 +32,7 @@ cd "$work/blog"
 
 "${composer[@]}" config --no-plugins allow-plugins.pestphp/pest-plugin true
 "${composer[@]}" install --no-interaction --no-progress --quiet
-"${composer[@]}" require --no-interaction --no-progress -W filament/filament:^5.0 offline-agency/filament-mongodb:0.0.0-dev
+"${composer[@]}" require --no-interaction --no-progress -W filament/filament:^5.0 offline-agency/filament-mongodb:0.0.0-dev "offline-agency/laravel-mongo-auto-sync:${AUTO_SYNC:-dev-develop#4083c96f5c64193189405c8d8110790a7364f3de} as 4.0.0"
 "${composer[@]}" require --dev --no-interaction --no-progress -W "phpunit/phpunit:^13.4" pestphp/pest:^5.0 pestphp/pest-plugin-laravel:^5.0 pestphp/pest-plugin-livewire:^5.0 pestphp/pest-plugin-browser:^5.0
 
 # the Filament integration, as an application developer would write it

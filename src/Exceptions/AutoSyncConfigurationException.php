@@ -52,6 +52,11 @@ final class AutoSyncConfigurationException extends LogicException
         return new self("The value of the relationship [{$relation}] of [{$model}] cannot be sent to Auto Sync: {$reason}");
     }
 
+    public static function targetQueryMismatch(string $resource, string $model, string $connection, string $collection): self
+    {
+        return new self("[{$resource}::getEloquentQuery()] must query [{$model}] on the Auto Sync target connection [{$connection}] and collection [{$collection}]. Apply the Resource's visibility filters to that query.");
+    }
+
     public static function parentRecord(string $resource): self
     {
         return new self("[{$resource}] is a nested resource: creating a record through its parent relationship is not supported by the Auto Sync bridge.");
@@ -65,5 +70,20 @@ final class AutoSyncConfigurationException extends LogicException
     public static function bulkDeleteWithoutRecords(string $resource): self
     {
         return new self("The bulk delete of the synchronised resource [{$resource}] must fetch the selected records (->fetchSelectedRecords()): a query delete would skip destroyWithSync().");
+    }
+
+    public static function unknownPendingDeletion(string $model): self
+    {
+        return new self("The pending deletion names [{$model}], which is not an Auto Sync model of this application: finish or remove that journal entry by hand.");
+    }
+
+    public static function notMongoConnection(string $connection): self
+    {
+        return new self("The connection [{$connection}] is not a MongoDB connection: synchronised deletions are journaled in the record's own MongoDB database.");
+    }
+
+    public static function ambiguousStoredKey(string $model, string $key): self
+    {
+        return new self("A synchronised write on [{$model}] with key [{$key}] is ambiguous. A literal BSON string containing 24 hexadecimal characters and its ObjectId share the same Auto Sync reference. Migrate the literal string to a distinct key before writing.");
     }
 }

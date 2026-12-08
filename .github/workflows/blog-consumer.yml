@@ -60,6 +60,8 @@ jobs:
           TELESCOPE: ${{ inputs.profile == 'absent' && 'absent' || 'installed' }}
           PLAYWRIGHT_INSTALL_FLAGS: --with-deps
           BLOG_REF: ${{ inputs.blog-ref }}
+          # the compatibility check installs the current develop instead of the tested commit
+          AUTO_SYNC: ${{ inputs.auto-sync-update && 'dev-develop' || '' }}
         run: consumers/blog/install.sh "$RUNNER_TEMP/consumer" "$BLOG_REF"
       - name: Update Auto Sync to the current develop
         if: inputs.auto-sync-update

@@ -67,7 +67,7 @@ class NativeArticleResource extends Resource
             ->defaultPaginationPageOption(5)
             ->paginated([5, 10, 25])
             ->recordActions([ViewAction::make(), EditAction::make(), SyncedDeleteAction::make()])
-            ->toolbarActions([BulkActionGroup::make([SyncedDeleteBulkAction::make()])]);
+            ->toolbarActions([BulkActionGroup::make([SyncedDeleteBulkAction::make(), SyncedDeleteBulkAction::make('deleteByQuery')->fetchSelectedRecords(false)])]);
     }
 
     public static function getPages(): array

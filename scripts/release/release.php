@@ -3,22 +3,36 @@
 /*
  * Release automation for merged pull requests (used by .github/workflows/release.yml).
  *
- *   php scripts/release/release.php plan       --event <event.json>                      -> key=value lines (GITHUB_OUTPUT)
- *   php scripts/release/release.php manifest   --lock composer.lock --out manifest.json
- *   php scripts/release/release.php notes      --event <event.json> --manifest manifest.json --out notes.md
- *   php scripts/release/release.php publish    --sha <commit> --bump patch|minor|major --notes notes.md --asset manifest.json
+ *   php scripts/release/release.php plan      --event <event.json>                      -> key=value lines (GITHUB_OUTPUT)
+ *   php scripts/release/release.php record    --sha <merge commit> --result <CI result|superseded> -> commit status release/ci
+ *   php scripts/release/release.php reconcile [--history .git] [--main origin/main] [--dry-run]
+ *   php scripts/release/release.php manifest  --lock composer.lock --out manifest.json
+ *   php scripts/release/release.php notes     --event <event.json> --manifest manifest.json --out notes.md
  *
- * Version rule: tags are vMAJOR.MINOR.PATCH. The first release is v0.1.0. Otherwise the highest existing tag is
+ * One SemVer tag and one GitHub release per eligible merged pull request, on its exact merge commit, after CI
+ * succeeded on that commit, in the order of the merges into main:
+ *
+ * - record: the release workflow stores the CI result of a merge commit as its `release/ci` commit status (a
+ *   rerun that passes overrides a failure; a failure never overrides a success, whatever the order of the posts). `superseded` (state error) is a
+ *   maintainer's decision that a failed merge, fixed by a later one, is never released: the walk goes past it;
+ * - reconcile: walks main's first-parent history after the last released commit (the highest version tag in that
+ *   history; v0.1.0 for this repository). Each merge commit of a pull request merged into main is released in turn
+ *   with the next version for its label; the walk stops at the first one whose CI has not succeeded, and reports
+ *   why. Commits that are not the merge commit of such a pull request are skipped. Queue arrival order never
+ *   decides: a run for a later merge releases the earlier ones first, or waits for them.
+ *
+ * Version rule: tags are vMAJOR.MINOR.PATCH, the first release is v0.1.0. Otherwise the highest version tag is
  * bumped by the single release:major / release:minor / release:patch label of the pull request (patch when there
- * is none). Two different release labels are an error. Precedence: a tag that already points at the merge commit
- * wins over everything (a rerun reuses it), then the label, then the patch default.
+ * is none). Two different release labels block the walk with an explicit reason.
  *
  * Safety: a tag is created once and never moved. Creation is atomic (the remote refuses an existing ref); after a
- * refusal the tag is read again: same commit -> already done, other commit -> another merge took the version, so
- * the next one is computed again (bounded retries), missing -> ambiguous, the run fails.
+ * refusal the state is read again: same commit -> already done; another commit -> a competing publisher advanced,
+ * the walk restarts from the new last release (bounded retries); missing -> ambiguous, the run fails. A commit
+ * that is an ancestor of an already released commit is never released. A tagged commit whose release or asset is
+ * missing is completed.
  *
  * Remote: GitHub REST API (GITHUB_REPOSITORY, GITHUB_TOKEN, GITHUB_API_URL), or a local bare repository for tests
- * (RELEASE_GIT_REMOTE=<path>, releases kept as JSON files next to it).
+ * (RELEASE_GIT_REMOTE=<path>; releases, pull requests and statuses kept as JSON files next to it).
  */
 
 namespace OfflineAgency\FilamentMongoDB\Release;
@@ -26,6 +40,8 @@ namespace OfflineAgency\FilamentMongoDB\Release;
 use RuntimeException;
 
 const MAX_ATTEMPTS = 5;
+
+const MAX_API_PAGES = 100;
 const LABELS = ['release:major' => 'major', 'release:minor' => 'minor', 'release:patch' => 'patch'];
 
 final class ReleaseError extends RuntimeException {}
@@ -43,9 +59,41 @@ interface Remote
     /** The names of the release's assets, or null when the release does not exist. */
     public function releaseAssets(string $tag): ?array;
 
-    public function createRelease(string $tag, string $notes): void;
+    public function ensureRelease(string $tag, string $notes): void;
 
     public function uploadAsset(string $tag, string $path): void;
+
+    /**
+     * The pull request whose merge commit is $sha, if any.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function pullRequestFor(string $sha): ?array;
+
+    /** The effective release/ci state of a commit, from every status ever recorded for it (see effectiveState()). */
+    public function ciState(string $sha): ?string;
+
+    public function recordCi(string $sha, string $state, string $description): void;
+}
+
+const CI_CONTEXT = 'release/ci';
+
+/**
+ * Statuses are records, never updated in place, and two record jobs can post in any order. The effective state is
+ * therefore derived from all of them, not from the newest: a maintainer's supersede (error) wins, then any success
+ * (a passing run is final), then the newest state.
+ *
+ * @param  list<string>  $states  newest first
+ */
+function effectiveState(array $states): ?string
+{
+    foreach (['error', 'success'] as $final) {
+        if (in_array($final, $states, true)) {
+            return $final;
+        }
+    }
+
+    return $states[0] ?? null;
 }
 
 final class Version
@@ -68,6 +116,16 @@ final class Version
     public static function isVersion(string $tag): bool
     {
         return (bool) preg_match('/^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/', $tag);
+    }
+
+    /**
+     * @return array{0: int, 1: int, 2: int}
+     */
+    public static function parse(string $tag): array
+    {
+        preg_match('/^v(\d+)\.(\d+)\.(\d+)$/', $tag, $m);
+
+        return [(int) ($m[1] ?? 0), (int) ($m[2] ?? 0), (int) ($m[3] ?? 0)];
     }
 
     /**
@@ -98,82 +156,233 @@ final class Version
     }
 }
 
-final class Publisher
+/**
+ * The local git history of main (full history: a shallow clone cannot prove ancestry).
+ */
+final class History
+{
+    public function __construct(private readonly string $gitDir, private readonly string $main) {}
+
+    /**
+     * main's first-parent commits after $after (all of them when null), oldest first.
+     *
+     * @return list<string>
+     */
+    public function mergesAfter(?string $after): array
+    {
+        $range = $after === null ? $this->main : "{$after}..{$this->main}";
+
+        return array_values(array_filter(explode("\n", $this->git(['rev-list', '--first-parent', '--reverse', $range]))));
+    }
+
+    public function isAncestor(string $ancestor, string $descendant): bool
+    {
+        return $this->git(['merge-base', '--is-ancestor', $ancestor, $descendant], allowFailure: true) !== null;
+    }
+
+    public function contains(string $sha): bool
+    {
+        return $this->git(['cat-file', '-e', "{$sha}^{commit}"], allowFailure: true) !== null && $this->isAncestor($sha, $this->main);
+    }
+
+    public function show(string $sha, string $path): ?string
+    {
+        return $this->git(['show', "{$sha}:{$path}"], allowFailure: true);
+    }
+
+    /**
+     * @param  list<string>  $args
+     */
+    private function git(array $args, bool $allowFailure = false): ?string
+    {
+        return run(array_merge(['git', '--git-dir', $this->gitDir], $args), $allowFailure);
+    }
+}
+
+final class Releaser
 {
     /** @var list<string> */
     public array $log = [];
 
-    public function __construct(private readonly Remote $remote) {}
+    /** @var list<string> released or completed: "tag=sha #pr" */
+    public array $released = [];
 
-    /**
-     * @param  list<string>  $assets
-     */
-    public function publish(string $sha, string $bump, string $notes, array $assets): string
-    {
-        if (! preg_match('/^[0-9a-f]{40}$/', $sha)) {
-            throw new ReleaseError("Invalid commit sha [{$sha}].");
-        }
+    public ?string $blocked = null;
 
-        $tag = $this->allocate($sha, $bump);
+    public ?string $actionTag = null;
 
-        $present = $this->remote->releaseAssets($tag);
-        $existed = $present !== null;
-        if ($present === null) {
-            $this->remote->createRelease($tag, $notes);
-            $this->log[] = "release {$tag} created";
-            // read again: a concurrent run may have created the release and uploaded its assets meanwhile
-            $present = $this->remote->releaseAssets($tag) ?? [];
-        }
+    public function __construct(private readonly Remote $remote, private readonly History $history) {}
 
-        // a rerun completes a release whose asset upload failed; an existing asset is never replaced
-        $missing = array_values(array_filter($assets, fn (string $asset) => ! in_array(basename($asset), $present, true)));
-        foreach ($missing as $asset) {
-            $this->remote->uploadAsset($tag, $asset);
-            $this->log[] = 'asset '.basename($asset)." uploaded to {$tag}";
-        }
-
-        if ($existed && $missing === []) {
-            $this->log[] = "release {$tag} already present: nothing to do";
-        }
-
-        return $tag;
-    }
-
-    private function allocate(string $sha, string $bump): string
+    public function reconcile(bool $dryRun = false, ?string $pushSha = null): void
     {
         for ($attempt = 1; $attempt <= MAX_ATTEMPTS; $attempt++) {
-            $tags = $this->remote->tags();
-
-            $existing = array_search($sha, array_filter($tags, Version::isVersion(...), ARRAY_FILTER_USE_KEY), true);
-            if ($existing !== false) {
-                $this->log[] = "tag {$existing} already points at {$sha}: reused";
-
-                return $existing;
+            if ($this->walk($dryRun, $pushSha)) {
+                return;
             }
-
-            $tag = Version::next(array_keys($tags), $bump);
-
-            if ($this->remote->createTag($tag, $sha)) {
-                $this->log[] = "tag {$tag} created at {$sha} (attempt {$attempt})";
-
-                return $tag;
-            }
-
-            $current = $this->remote->tagSha($tag);
-            if ($current === $sha) {
-                $this->log[] = "tag {$tag} created concurrently at {$sha}: reused";
-
-                return $tag;
-            }
-            if ($current === null) {
-                throw new ReleaseError("Creating {$tag} was refused but the tag cannot be read back: ambiguous state, nothing published.");
-            }
-
-            $this->log[] = "tag {$tag} already taken by {$current}: retrying (attempt {$attempt})";
         }
 
         throw new ReleaseError('No version could be allocated after '.MAX_ATTEMPTS.' attempts: too many concurrent releases.');
     }
+
+    /**
+     * @return bool false when a competing publisher changed the tags: walk again from the new state
+     */
+    private function walk(bool $dryRun, ?string $pushSha): bool
+    {
+        $this->released = [];
+        $this->actionTag = null;
+        $this->blocked = null;
+        $tags = array_filter($this->remote->tags(), Version::isVersion(...), ARRAY_FILTER_USE_KEY);
+        $anchor = $this->lastReleased($tags);
+        $this->log[] = $anchor === null ? 'no release in main yet' : "last release in main: {$anchor} ({$tags[$anchor]})";
+
+        if ($anchor !== null && ! $dryRun) {
+            // a run that created this tag may have stopped before its release or asset
+            $this->complete($anchor, $tags[$anchor], fn () => $this->remote->pullRequestFor($tags[$anchor]));
+        }
+
+        foreach ($this->history->mergesAfter($anchor === null ? null : $tags[$anchor]) as $sha) {
+            $tag = array_search($sha, $tags, true);
+            $pr = $this->remote->pullRequestFor($sha);
+
+            if ($tag !== false) {
+                // released by a run that stopped before its release or asset was complete
+                $dryRun || $this->complete($tag, $sha, fn () => $pr);
+
+                continue;
+            }
+
+            if ($pr === null || ($pr['merged'] ?? false) !== true || ($pr['base']['ref'] ?? null) !== 'main' || ($pr['merge_commit_sha'] ?? null) !== $sha) {
+                $this->log[] = "{$sha}: not the merge commit of a pull request merged into main, skipped";
+
+                continue;
+            }
+
+            $number = (int) ($pr['number'] ?? 0);
+            $state = $this->remote->ciState($sha);
+            if ($state === 'error') {
+                $this->log[] = "#{$number} {$sha}: superseded by the maintainers, never released";
+
+                continue;
+            }
+            if ($state !== 'success') {
+                $this->blocked = "#{$number} {$sha}: CI on the merge commit ".($state === null ? 'has not reported yet' : "is {$state}")
+                    .'. This and every later merge wait: re-run the release workflow of that pull request (or run it with workflow_dispatch and this sha) once CI succeeds, or, if a later merge fixes it, run it with this sha and supersede.';
+
+                return true;
+            }
+
+            try {
+                $bump = Version::bump(array_map(fn ($l) => (string) ($l['name'] ?? $l), $pr['labels'] ?? []));
+            } catch (ReleaseError $error) {
+                $this->blocked = "#{$number} {$sha}: ".$error->getMessage().' Fix the labels, then re-run the release workflow.';
+
+                return true;
+            }
+
+            $tag = Version::next(array_keys($tags), $bump);
+
+            if ($dryRun) {
+                $this->released[] = "{$tag}={$sha} #{$number} (dry run)";
+                $tags[$tag] = $sha;
+
+                continue;
+            }
+
+            if ($sha === $pushSha) {
+                // The public action can only publish github.sha on a push. Let it complete this
+                // eligible merge before reconciling later SHAs, under the same publisher lock.
+                $this->actionTag = $tag;
+
+                return true;
+            }
+
+            if (! $this->remote->createTag($tag, $sha)) {
+                $current = $this->remote->tagSha($tag);
+                if ($current === null) {
+                    throw new ReleaseError("Creating {$tag} was refused but the tag cannot be read back: ambiguous state, nothing published.");
+                }
+                if ($current !== $sha) {
+                    $this->log[] = "tag {$tag} already taken by {$current}: a competing publisher advanced, walking again";
+
+                    return false;
+                }
+                $this->log[] = "tag {$tag} created concurrently at {$sha}: reused";
+            } else {
+                $this->log[] = "tag {$tag} created at {$sha} for #{$number} ({$bump})";
+            }
+
+            $tags[$tag] = $sha;
+            $this->complete($tag, $sha, fn () => $pr);
+            $this->released[] = "{$tag}={$sha} #{$number}";
+        }
+
+        return true;
+    }
+
+    /**
+     * The highest version tag whose commit is in main's history. A commit before it is never released.
+     *
+     * @param  array<string, string>  $tags
+     */
+    private function lastReleased(array $tags): ?string
+    {
+        uksort($tags, fn (string $a, string $b) => Version::parse($b) <=> Version::parse($a));
+
+        foreach ($tags as $tag => $sha) {
+            if ($this->history->contains($sha)) {
+                return $tag;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Creates the release of a tag and uploads its missing manifest; an existing release or asset is kept.
+     *
+     * @param  callable(): (array<string, mixed>|null)  $pr
+     */
+    private function complete(string $tag, string $sha, callable $pr): void
+    {
+        $present = $this->remote->releaseAssets($tag);
+        if ($present !== null && in_array('manifest.json', $present, true)) {
+            return;
+        }
+
+        $manifest = manifestFromLock($this->history->show($sha, 'composer.lock'), "composer.lock at {$sha}");
+        $asset = sys_get_temp_dir().'/release-'.bin2hex(random_bytes(6)).'/manifest.json';
+        @mkdir(dirname($asset), recursive: true);
+        file_put_contents($asset, json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)."\n");
+
+        $this->remote->ensureRelease($tag, notes($pr() ?? ['title' => $tag, 'number' => '?', 'body' => ''], $manifest));
+
+        // Another publisher may have uploaded the asset while the release was being completed.
+        if (! in_array('manifest.json', $this->remote->releaseAssets($tag) ?? [], true)) {
+            $this->remote->uploadAsset($tag, $asset);
+            $this->log[] = "asset manifest.json uploaded to {$tag}";
+        }
+    }
+}
+
+/**
+ * @param  list<string>  $command
+ */
+function run(array $command, bool $allowFailure = false): ?string
+{
+    $process = proc_open($command, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+    $out = stream_get_contents($pipes[1]);
+    $err = stream_get_contents($pipes[2]);
+    $code = proc_close($process);
+
+    if ($code !== 0) {
+        if ($allowFailure) {
+            return null;
+        }
+        throw new ReleaseError(implode(' ', $command).": {$err}");
+    }
+
+    return (string) $out;
 }
 
 /**
@@ -228,7 +437,7 @@ final class GitRemote implements Remote
         return is_file($file) ? array_keys(json_decode((string) file_get_contents($file), true)['assets']) : null;
     }
 
-    public function createRelease(string $tag, string $notes): void
+    public function ensureRelease(string $tag, string $notes): void
     {
         if (getenv('RELEASE_TEST_FAIL_RELEASE') === '1') {
             throw new ReleaseError('Simulated failure while creating the release.');
@@ -255,25 +464,46 @@ final class GitRemote implements Remote
         file_put_contents($file, json_encode($release, JSON_PRETTY_PRINT));
     }
 
+    public function pullRequestFor(string $sha): ?array
+    {
+        foreach ($this->json('prs') as $pr) {
+            if (($pr['merge_commit_sha'] ?? null) === $sha) {
+                return $pr;
+            }
+        }
+
+        return null;
+    }
+
+    public function ciState(string $sha): ?string
+    {
+        return effectiveState(array_reverse((array) ($this->json('statuses')[$sha] ?? [])));
+    }
+
+    public function recordCi(string $sha, string $state, string $description): void
+    {
+        // appended, as GitHub keeps every status
+        $statuses = $this->json('statuses');
+        $statuses[$sha] = [...(array) ($statuses[$sha] ?? []), $state];
+        file_put_contents("{$this->repository}.statuses.json", json_encode($statuses, JSON_PRETTY_PRINT));
+    }
+
+    /**
+     * @return array<mixed>
+     */
+    private function json(string $name): array
+    {
+        $file = "{$this->repository}.{$name}.json";
+
+        return is_file($file) ? (array) json_decode((string) file_get_contents($file), true) : [];
+    }
+
     /**
      * @param  list<string>  $args
      */
     private function git(array $args, bool $allowFailure = false): ?string
     {
-        $command = array_merge(['git', '--git-dir', $this->repository], $args);
-        $process = proc_open($command, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
-        $out = stream_get_contents($pipes[1]);
-        $err = stream_get_contents($pipes[2]);
-        $code = proc_close($process);
-
-        if ($code !== 0) {
-            if ($allowFailure) {
-                return null;
-            }
-            throw new ReleaseError('git '.implode(' ', $args).": {$err}");
-        }
-
-        return (string) $out;
+        return run(array_merge(['git', '--git-dir', $this->repository], $args), $allowFailure);
     }
 }
 
@@ -283,11 +513,10 @@ final class GitHubRemote implements Remote
 
     public function tags(): array
     {
-        [$status, $refs] = $this->request('GET', "/repos/{$this->repository}/git/matching-refs/tags/v");
-        $this->expect($status, [200], 'list tags');
+        // The tags endpoint returns the peeled commit SHA for both annotated and lightweight tags.
         $tags = [];
-        foreach ($refs as $ref) {
-            $tags[substr($ref['ref'], strlen('refs/tags/'))] = $ref['object']['sha'];
+        foreach ($this->pages("/repos/{$this->repository}/tags?per_page=100", 'tags') as $tag) {
+            $tags[$tag['name']] = $tag['commit']['sha'];
         }
 
         return $tags;
@@ -312,7 +541,17 @@ final class GitHubRemote implements Remote
         }
         $this->expect($status, [200], "read tag {$tag}");
 
-        return $ref['object']['sha'];
+        $object = $ref['object'];
+        while ($object['type'] === 'tag') {
+            [$status, $annotation] = $this->request('GET', "/repos/{$this->repository}/git/tags/{$object['sha']}");
+            $this->expect($status, [200], "peel tag {$tag}");
+            $object = $annotation['object'];
+        }
+        if ($object['type'] !== 'commit') {
+            throw new ReleaseError("Tag {$tag} does not identify a commit.");
+        }
+
+        return $object['sha'];
     }
 
     /** @return array<string, mixed>|null */
@@ -331,13 +570,28 @@ final class GitHubRemote implements Remote
         return $release === null ? null : array_column($release['assets'] ?? [], 'name');
     }
 
-    public function createRelease(string $tag, string $notes): void
+    public function ensureRelease(string $tag, string $notes): void
     {
-        [$status] = $this->request('POST', "/repos/{$this->repository}/releases", ['tag_name' => $tag, 'name' => $tag, 'body' => $notes]);
-        if ($status === 422 && $this->release($tag) !== null) {
-            return; // created by a concurrent rerun
+        $release = $this->release($tag);
+        if ($release === null) {
+            [$status] = $this->request('POST', "/repos/{$this->repository}/releases", ['tag_name' => $tag, 'name' => $tag, 'body' => $notes]);
+            if ($status === 201) {
+                return;
+            }
+            if ($status !== 422 || ($release = $this->release($tag)) === null) {
+                throw new ReleaseError("GitHub API: create release {$tag} answered HTTP {$status}.");
+            }
         }
-        $this->expect($status, [201], "create release {$tag}");
+
+        // Preserve the shared action's generated notes. A retry between this write and the asset
+        // upload keeps the body and adds the lock and PR details exactly once.
+        $body = (string) ($release['body'] ?? '');
+        if (! str_contains($body, $notes)) {
+            [$status] = $this->request('PATCH', "/repos/{$this->repository}/releases/{$release['id']}", [
+                'body' => $notes."\n\n".$body,
+            ]);
+            $this->expect($status, [200], "complete the notes of {$tag}");
+        }
     }
 
     public function uploadAsset(string $tag, string $path): void
@@ -351,6 +605,69 @@ final class GitHubRemote implements Remote
         $this->expect($status, [201], 'upload '.basename($path));
     }
 
+    public function pullRequestFor(string $sha): ?array
+    {
+        foreach ($this->pages("/repos/{$this->repository}/commits/{$sha}/pulls?per_page=100", "pull requests of {$sha}") as $pr) {
+            if (($pr['merge_commit_sha'] ?? null) === $sha && ($pr['merged_at'] ?? null) !== null && ($pr['base']['ref'] ?? null) === 'main') {
+                return $pr + ['merged' => true];
+            }
+        }
+
+        return null;
+    }
+
+    public function ciState(string $sha): ?string
+    {
+        $states = [];
+        foreach ($this->pages("/repos/{$this->repository}/commits/{$sha}/statuses?per_page=100", "statuses of {$sha}") as $status) {
+            if (($status['context'] ?? null) === CI_CONTEXT) {
+                $states[] = (string) $status['state'];
+            }
+        }
+
+        return effectiveState($states);
+    }
+
+    /** @return \Generator<int, array<string, mixed>> */
+    private function pages(string $url, string $what): \Generator
+    {
+        for ($page = 1; $url !== null; $page++) {
+            if ($page > MAX_API_PAGES) {
+                throw new ReleaseError("GitHub API: {$what} span more than ".MAX_API_PAGES.' pages: not all read, nothing published.');
+            }
+            [$status, $items, $headers] = $this->request('GET', $url);
+            $this->expect($status, [200], "read the {$what} (page {$page})");
+            if (! is_array($items) || ! array_is_list($items)) {
+                throw new ReleaseError("GitHub API: read the {$what} (page {$page}) returned no list.");
+            }
+            yield from $items;
+
+            $url = self::nextPage($headers);
+        }
+    }
+
+    /**
+     * The rel="next" URL of a paginated answer (RFC 8288 Link header), or null on its last page.
+     *
+     * @param  list<string>  $headers
+     */
+    private static function nextPage(array $headers): ?string
+    {
+        foreach ($headers as $header) {
+            if (preg_match('/^link:(.*)$/i', $header, $link) && preg_match('/<([^>]+)>\s*;\s*rel="?next"?/i', $link[1], $next)) {
+                return $next[1];
+            }
+        }
+
+        return null;
+    }
+
+    public function recordCi(string $sha, string $state, string $description): void
+    {
+        [$status] = $this->request('POST', "/repos/{$this->repository}/statuses/{$sha}", ['state' => $state, 'context' => CI_CONTEXT, 'description' => $description]);
+        $this->expect($status, [201], "record the CI result of {$sha}");
+    }
+
     /**
      * @param  list<int>  $expected
      */
@@ -362,7 +679,7 @@ final class GitHubRemote implements Remote
     }
 
     /**
-     * @return array{0: int, 1: mixed}
+     * @return array{0: int, 1: mixed, 2: list<string>} the HTTP status, the decoded body and the response headers
      */
     private function request(string $method, string $path, mixed $body = null, string $type = 'application/json'): array
     {
@@ -380,12 +697,14 @@ final class GitHubRemote implements Remote
             'content' => $body === null ? null : (is_string($body) ? $body : json_encode($body)),
         ]]);
         $response = @file_get_contents($url, false, $context);
-        $status = isset($http_response_header[0]) && preg_match('/\s(\d{3})\s?/', $http_response_header[0], $m) ? (int) $m[1] : 0;
+        // the status line, then the headers (PHP 8.4+; the release workflow runs PHP 8.5)
+        $headers = http_get_last_response_headers() ?? [];
+        $status = isset($headers[0]) && preg_match('/\s(\d{3})\s?/', $headers[0], $m) ? (int) $m[1] : 0;
         if ($status === 0) {
             throw new ReleaseError("GitHub API: {$method} {$path} did not answer.");
         }
 
-        return [$status, json_decode((string) $response, true)];
+        return [$status, json_decode((string) $response, true), array_slice($headers, 1)];
     }
 }
 
@@ -397,8 +716,10 @@ function options(array $argv): array
     $options = [];
     for ($i = 2; $i < count($argv); $i++) {
         if (str_starts_with($argv[$i], '--')) {
-            $options[substr($argv[$i], 2)] = $argv[$i + 1] ?? '';
-            $i++;
+            $next = $argv[$i + 1] ?? null;
+            // a flag (--dry-run) has no value
+            $options[substr($argv[$i], 2)] = $next === null || str_starts_with($next, '--') ? '' : $next;
+            $i += $next === null || str_starts_with($next, '--') ? 0 : 1;
         }
     }
 
@@ -436,11 +757,11 @@ function event(string $file): array
 /**
  * @return array{packages: array<string, array{version: string, reference: string|null}>, auto_sync_ref: string|null}
  */
-function manifest(string $lock): array
+function manifestFromLock(?string $contents, string $what): array
 {
-    $data = json_decode((string) @file_get_contents($lock), true);
+    $data = json_decode((string) $contents, true);
     if (! is_array($data) || ! isset($data['packages'])) {
-        throw new ReleaseError("Unreadable lock file: {$lock}");
+        throw new ReleaseError("Unreadable lock file: {$what}");
     }
 
     $packages = [];
@@ -456,6 +777,35 @@ function manifest(string $lock): array
         // the exact Composer reference to reproduce the tested Auto Sync, independent of where develop is now
         'auto_sync_ref' => $autoSync === null ? null : $autoSync['version'].'#'.$autoSync['reference'],
     ];
+}
+
+/**
+ * Pull request fields are data: written to a file or sent to the API, never evaluated by a shell.
+ *
+ * @param  array<string, mixed>  $pr
+ * @param  array<string, mixed>  $manifest
+ */
+function notes(array $pr, array $manifest): string
+{
+    return '## '.str_replace(["\r", "\n"], ' ', (string) ($pr['title'] ?? ''))." (#{$pr['number']})\n\n"
+        .trim((string) ($pr['body'] ?? ''))."\n\n"
+        ."### Tested with\n\n"
+        .'- offline-agency/laravel-mongo-auto-sync: `'.($manifest['auto_sync_ref'] ?? 'not installed')."`\n"
+        ."- Full list of resolved versions: `manifest.json` attached to this release.\n";
+}
+
+/**
+ * The commit status of a CI result of the release workflow (needs.ci.result).
+ */
+function ciStatus(string $result): string
+{
+    return match ($result) {
+        'success' => 'success',
+        'failure', 'cancelled', 'skipped' => 'failure',
+        // a maintainer's decision: this merge is never released, the walk continues after it
+        'superseded' => 'error',
+        default => throw new ReleaseError("Unknown CI result [{$result}]."),
+    };
 }
 
 function main(array $argv): int
@@ -482,34 +832,49 @@ function main(array $argv): int
 
             return 0;
 
+        case 'record':
+            $sha = $o['sha'] ?? '';
+            if (! preg_match('/^[0-9a-f]{40}$/', $sha)) {
+                throw new ReleaseError("Invalid commit sha [{$sha}].");
+            }
+            $result = $o['result'] ?? '';
+            $state = ciStatus($result);
+            // no read before the write: the effective state is derived from every recorded status (effectiveState())
+            remote()->recordCi($sha, $state, $result === 'superseded' ? 'Superseded: never released' : "CI on the merge commit: {$result}");
+            echo "recorded {$sha} {$state}\n";
+
+            return 0;
+
+        case 'reconcile':
+            $releaser = new Releaser(remote(), new History($o['history'] ?? '.git', $o['main'] ?? 'origin/main'));
+            try {
+                $releaser->reconcile(array_key_exists('dry-run', $o), $o['handoff-sha'] ?? null);
+            } finally {
+                foreach ($releaser->log as $line) {
+                    fwrite(STDERR, $line."\n");
+                }
+            }
+            foreach ($releaser->released as $line) {
+                echo $line."\n";
+            }
+            if ($releaser->actionTag !== null) {
+                echo "action_tag={$releaser->actionTag}\n";
+            }
+            if ($releaser->blocked !== null) {
+                echo "blocked={$releaser->blocked}\n";
+                fwrite(STDERR, "::warning::Release waiting: {$releaser->blocked}\n");
+            }
+
+            return 0;
+
         case 'manifest':
-            file_put_contents($o['out'], json_encode(manifest($o['lock']), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)."\n");
+            file_put_contents($o['out'], json_encode(manifestFromLock((string) @file_get_contents($o['lock']), $o['lock']), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)."\n");
 
             return 0;
 
         case 'notes':
             $pr = event($o['event'])['pull_request'];
-            $manifest = json_decode((string) file_get_contents($o['manifest']), true);
-            // pull request fields are data: written to a file, never evaluated by a shell
-            $notes = '## '.str_replace(["\r", "\n"], ' ', (string) $pr['title'])." (#{$pr['number']})\n\n"
-                .trim((string) ($pr['body'] ?? ''))."\n\n"
-                ."### Tested with\n\n"
-                .'- offline-agency/laravel-mongo-auto-sync: `'.($manifest['auto_sync_ref'] ?? 'not installed')."`\n"
-                ."- Full list of resolved versions: `manifest.json` attached to this release.\n";
-            file_put_contents($o['out'], $notes);
-
-            return 0;
-
-        case 'publish':
-            $publisher = new Publisher(remote());
-            try {
-                $tag = $publisher->publish($o['sha'] ?? '', $o['bump'] ?? 'patch', (string) file_get_contents($o['notes']), isset($o['asset']) ? [$o['asset']] : []);
-            } finally {
-                foreach ($publisher->log as $line) {
-                    fwrite(STDERR, $line."\n");
-                }
-            }
-            echo "tag={$tag}\n";
+            file_put_contents($o['out'], notes($pr, (array) json_decode((string) file_get_contents($o['manifest']), true)));
 
             return 0;
     }

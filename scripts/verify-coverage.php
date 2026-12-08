@@ -5,9 +5,9 @@
  *
  *   php scripts/verify-coverage.php build/coverage/clover.xml src
  *
- * Fails unless (1) every PHP file of the source directory is in the report (a file never loaded by the tests
- * must still be counted), (2) every file with executable lines is in the report with covered === total, and (3)
- * the project totals match the sum of the files. A percentage is never used: 999/1000 rounds to 100%.
+ * Every PHP source file must appear exactly once, including files the tests never load. Each file must have
+ * all its statements covered and the project totals must match the sum of the files. Integer counters keep
+ * percentages such as 9999/10000 from passing by rounding.
  */
 [$script, $clover, $sourceDir] = $argv + [null, 'build/coverage/clover.xml', 'src'];
 
@@ -20,10 +20,15 @@ $sourceDir = realpath($sourceDir) ?: exit(fwrite(STDERR, "Source directory not f
 $xml = simplexml_load_file($clover) ?: exit(fwrite(STDERR, "Invalid Clover XML\n") ? 1 : 1);
 
 $reported = [];
+$errors = [];
 $statements = 0;
 $covered = 0;
 foreach ($xml->xpath('//file') as $file) {
     $path = realpath((string) $file['name']) ?: (string) $file['name'];
+    if (isset($reported[$path])) {
+        $errors[] = "{$path}: duplicate file in the Clover report";
+    }
+
     $metrics = $file->metrics;
     $fileStatements = (int) $metrics['statements'];
     $fileCovered = (int) $metrics['coveredstatements'];
@@ -40,7 +45,6 @@ foreach ($xml->xpath('//file') as $file) {
     $covered += $fileCovered;
 }
 
-$errors = [];
 $sources = new RegexIterator(new RecursiveIteratorIterator(new RecursiveDirectoryIterator($sourceDir, FilesystemIterator::SKIP_DOTS)), '/\.php$/');
 $sourceCount = 0;
 foreach ($sources as $source) {

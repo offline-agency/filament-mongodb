@@ -13,7 +13,7 @@
     "require": {
         "php": "^8.2",
         "ext-mongodb": "*",
-        "filament/filament": "^5.0",
+        "filament/filament": "^5.12.1",
         "illuminate/contracts": "^11.28|^12.0|^13.0",
         "mongodb/laravel-mongodb": "^5.4"
     },
@@ -21,10 +21,10 @@
         "larastan/larastan": "^3.0",
         "laravel/pint": "^1.18",
         "offline-agency/laravel-mongo-auto-sync": "dev-develop",
-        "orchestra/testbench": "^9.0|^10.0|^11.0",
-        "pestphp/pest": "^3.7|^4.0",
-        "pestphp/pest-plugin-laravel": "^3.0|^4.0",
-        "pestphp/pest-plugin-livewire": "^3.0|^4.0",
+        "orchestra/testbench": "^11.0",
+        "pestphp/pest": "^5.0",
+        "pestphp/pest-plugin-laravel": "^5.0",
+        "pestphp/pest-plugin-livewire": "^5.0",
         "symfony/yaml": "^7.2 || ^8.0"
     },
     "suggest": {
@@ -44,8 +44,15 @@
         "lint": "pint",
         "lint:check": "pint --test",
         "stan": "phpstan analyse --memory-limit=1G",
-        "test": "pest",
-        "test:coverage": "pest --coverage --min=100 --coverage-clover=build/coverage/clover.xml"
+        "test": [
+            "Composer\\Config::disableProcessTimeout",
+            "pest --parallel --processes=2"
+        ],
+        "test:coverage": [
+            "Composer\\Config::disableProcessTimeout",
+            "pest --parallel --processes=2 --coverage --min=100 --coverage-clover=build/coverage/clover.xml",
+            "@php scripts/verify-coverage.php build/coverage/clover.xml src"
+        ]
     },
     "config": {
         "sort-packages": true,

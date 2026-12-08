@@ -12,6 +12,7 @@ use OfflineAgency\FilamentMongoDB\AutoSync\RelationshipPayload;
 use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Article;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Category;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\CategoryResource;
 
 beforeEach(function () {
     $this->news = Category::query()->create(['name' => 'News', 'slug' => 'news', 'featured_at' => '2026-05-06 07:08:09']);
@@ -104,4 +105,105 @@ it('produces data that storeWithSync accepts and stores as the target copies', f
 
     expect(rawDocument('categories', $this->news->getKey())['articles'][0]['title'])->toBe('Direct')
         ->and(rawDocument('articles', $article->getKey())['categories'][0]['featured_at'])->toBeInstanceOf(UTCDateTime::class);
+});
+
+describe('references of a relationship with a target', function () {
+    beforeEach(function () {
+        $this->allowed = Category::query()->create(['name' => 'Allowed', 'slug' => 'allowed']);
+        $this->excluded = Category::query()->create(['name' => 'Excluded', 'slug' => 'excluded']);
+        // the same Resource query for every representation: the target Resource grants "allowed" only
+        CategoryResource::$scope = fn ($query) => $query->where('slug', '!=', 'excluded');
+    });
+
+    afterEach(fn () => CategoryResource::$scope = null);
+
+    $representations = [
+        'id' => fn (Category $category) => (string) $category->getKey(),
+        'list of ids' => fn (Category $category) => [(string) $category->getKey()],
+        'document' => fn (Category $category) => ['ref_id' => (string) $category->getKey(), 'name' => 'Outdated'],
+        'list of documents' => fn (Category $category) => [['ref_id' => (string) $category->getKey(), 'name' => 'Outdated']],
+        'JSON list of documents' => fn (Category $category) => json_encode([['ref_id' => (string) $category->getKey(), 'name' => 'Outdated']]),
+        'JSON document' => fn (Category $category) => json_encode(['ref_id' => (string) $category->getKey(), 'name' => 'Outdated']),
+        'JSON list of ids' => fn (Category $category) => json_encode([(string) $category->getKey()]),
+        'JSON id' => fn (Category $category) => json_encode((string) $category->getKey()),
+        'documents keyed by item' => fn (Category $category) => ['item-1' => ['ref_id' => (string) $category->getKey(), 'name' => 'Outdated']],
+    ];
+
+    it('rebuilds a permitted target from its stored values', function (Closure $represent) {
+        foreach (['categories', 'primary_category'] as $relationship) {
+            $documents = json_decode(RelationshipPayload::build(new Article, [$relationship => $represent($this->allowed)], creating: false)[$relationship], true);
+
+            expect($documents)->toBe([['ref_id' => (string) $this->allowed->getKey(), 'name' => 'Allowed', 'slug' => 'allowed', 'featured_at' => null]]);
+        }
+    })->with($representations);
+
+    it('rejects an excluded or missing target with the same field error', function (Closure $represent) {
+        foreach ([$this->excluded, (new Category)->forceFill(['id' => (string) new ObjectId])] as $target) {
+            foreach (['categories', 'primary_category'] as $relationship) {
+                try {
+                    RelationshipPayload::build(new Article, [$relationship => $represent($target)], creating: false);
+                    $this->fail("{$relationship} accepted");
+                } catch (ValidationException $exception) {
+                    expect(array_keys($exception->errors()))->toBe(["data.{$relationship}"]);
+                }
+            }
+        }
+    })->with($representations);
+
+    it('rejects a malformed reference with the same field error', function (mixed $value) {
+        try {
+            RelationshipPayload::build(new Article, ['categories' => $value], creating: false);
+            $this->fail('accepted');
+        } catch (ValidationException $exception) {
+            expect(array_keys($exception->errors()))->toBe(['data.categories']);
+        }
+    })->with([
+        'document without ref_id' => [[['name' => 'Allowed']]],
+        'single document without ref_id' => [['name' => 'Allowed']],
+        'empty JSON object' => ['{}'],
+        'JSON document without ref_id' => ['{"name": "Allowed"}'],
+        'empty ref_id' => [[['ref_id' => '']]],
+        'nested list' => [[[['x']]]],
+        'JSON scalar' => ['true'],
+        'object' => [[new stdClass]],
+    ]);
+
+    it('never reads the values of a document without ref_id as references', function () {
+        foreach ([['name' => (string) $this->allowed->getKey()], json_encode(['name' => (string) $this->allowed->getKey()])] as $value) {
+            expect(fn () => RelationshipPayload::build(new Article, ['categories' => $value], creating: false))->toThrow(ValidationException::class);
+        }
+    });
+
+    it('keeps the order and removes duplicates across representations', function () {
+        $other = Category::query()->create(['name' => 'Other', 'slug' => 'other']);
+        $documents = json_decode(RelationshipPayload::build(new Article, ['categories' => [
+            ['ref_id' => (string) $other->getKey()], (string) $this->allowed->getKey(), (string) $other->getKey(),
+        ]], creating: false)['categories'], true);
+
+        expect(array_column($documents, 'ref_id'))->toBe([(string) $other->getKey(), (string) $this->allowed->getKey()]);
+    });
+
+    it('checks the single value of an EmbedsOne after decoding', function (mixed $value) {
+        expect(fn () => RelationshipPayload::build(new Article, ['primary_category' => $value], creating: false))
+            ->toThrow(AutoSyncConfigurationException::class, 'single value');
+    })->with([
+        'JSON list of two documents' => fn () => json_encode([['ref_id' => (string) $this->allowed->getKey()], ['ref_id' => (string) $this->news->getKey()]]),
+        'list of two documents' => fn () => [['ref_id' => (string) $this->allowed->getKey()], ['ref_id' => (string) $this->news->getKey()]],
+    ]);
+
+    it('accepts the same target twice in an EmbedsOne', function () {
+        $documents = json_decode(RelationshipPayload::build(new Article, ['primary_category' => json_encode([['ref_id' => (string) $this->allowed->getKey()], (string) $this->allowed->getKey()])], creating: false)['primary_category'], true);
+
+        expect($documents)->toHaveCount(1);
+    });
+});
+
+it('refuses several values for an EmbedsOne relationship without a target', function () {
+    $model = new class extends Article
+    {
+        protected $mongoRelation = ['address' => ['type' => 'EmbedsOne', 'model' => Category::class]];
+    };
+
+    expect(fn () => RelationshipPayload::build($model, ['address' => [['city' => 'Turin'], ['city' => 'Milan']]], creating: false))
+        ->toThrow(AutoSyncConfigurationException::class, 'takes a single value');
 });

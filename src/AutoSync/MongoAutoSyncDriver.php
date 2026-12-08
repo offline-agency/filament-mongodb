@@ -6,9 +6,11 @@ use Filament\Facades\Filament;
 use Filament\Resources\Pages\Page as ResourcePage;
 use Filament\Resources\Resource;
 use Filament\Schemas\Schema;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Http\Request;
+use MongoDB\BSON\ObjectId;
 use OfflineAgency\FilamentMongoDB\Contracts\SyncsWithMongoAutoSync;
 use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
 use OfflineAgency\FilamentMongoDB\FilamentMongoDBPlugin;
@@ -142,6 +144,7 @@ final class MongoAutoSyncDriver
     {
         $this->guardForm($record, $form);
 
+        self::guardWritableKey($record);
         $record = self::writable($record);
 
         // partial: a field or relationship absent from the state (hidden, not dehydrated, other section) is kept
@@ -157,45 +160,113 @@ final class MongoAutoSyncDriver
      * - once the record is deleted, destroyWithSync() removes the copies and the children, also when a `deleted`
      *   listener then fails (the exception is rethrown after the cleanup), and without deleting the record a
      *   second time (a soft-deleted instance stays marked as existing).
+     *
+     * The record is journaled before it is deleted (PendingDeletion): a cleanup that fails, or a process that
+     * stops, leaves a journal entry that `filament-mongodb:resume-deletions` finishes.
      */
     public function delete(MDModel $record): bool
     {
-        $record = self::writable($record);
+        self::guardWritableKey($record);
 
         // destroyWithSync() validates these before deleting anything: keep that guarantee with delete() first
         foreach ($record->getMongoRelation() as $relation) {
             SyncHelper::deletesReferencedChildren($relation);
         }
 
+        // Keep the Resource's visibility constraints and the instance's actual connection. The Resource's
+        // SELECT or embedded eager loads are presentation details and cannot supply a deletion snapshot.
+        $visible = $this->resource::getEloquentQuery()->applyScopes();
+        $snapshot = self::storedQuery($record, PendingDeletion::key($record))
+            ->where(static fn (Builder $query) => $query->mergeConstraintsFrom($visible))
+            ->firstOrFail();
+        if ($record->getParentRelation() !== null) {
+            $record = $snapshot;
+        } else {
+            // Preserve model-specific listeners, relation configuration and target-sync settings.
+            $record->setRawAttributes($snapshot->getAttributes(), sync: true)->unsetRelations();
+        }
+
+        $pending = PendingDeletion::open($record, $this->resource);
+
         try {
             $deleted = $record->delete() === true;
         } catch (Throwable $exception) {
-            if (! self::isStored($record)) {
-                self::cleanUp($record);
+            // Eloquent marks the instance deleted before firing its deleted listeners. One of those
+            // listeners may already have recreated this key and then thrown.
+            if ($record->exists && ! (method_exists($record, 'trashed') && $record->trashed()) && self::isStored($record)) {
+                $pending->release();
+
+                throw $exception;
+            }
+
+            try {
+                // the `deleted` observer may have stopped before dispatching every background removal
+                $pending->deleted();
+                $pending->finish(dispatchJobs: true);
+            } catch (Throwable) {
+                // journaled with its error; the deletion failure is the one reported
             }
 
             throw $exception;
         }
 
-        if ($deleted) {
-            self::cleanUp($record);
+        if (! $deleted) {
+            $pending->release();
+
+            return false;
         }
 
-        return $deleted;
+        $pending->deleted();
+        $pending->finish(dispatchJobs: false);
+
+        return true;
     }
 
-    private static function isStored(MDModel $record): bool
+    /**
+     * Whether the record is still stored and not soft-deleted. The record is read by its key as stored, with its
+     * BSON type: find() casts the key with the model's key type and would read the string "123" for the integer
+     * 123. Global scopes are left out (a record outside them is still stored), soft deletes are checked here.
+     *
+     * @internal
+     */
+    public static function isStored(MDModel $record): bool
     {
-        $stored = $record->newQueryWithoutScopes()->find($record->getKey());
+        $stored = self::storedQuery($record, PendingDeletion::key($record))->first();
 
         return $stored instanceof MDModel && ! (method_exists($stored, 'trashed') && $stored->trashed());
     }
 
-    private static function cleanUp(MDModel $record): void
+    /**
+     * @return Builder<MDModel>
+     */
+    private static function storedQuery(MDModel $record, mixed $key): Builder
     {
-        // destroyWithSync()'s own delete() then returns without writing or firing events
-        $record->exists = false;
-        $record->destroyWithSync();
+        $field = in_array($record->getKeyName(), ['id', '_id'], true) ? '_id' : $record->getKeyName();
+
+        // An expression with a BSON literal keeps a stored string's type, even if it looks like an ObjectId.
+        return $record->newQueryWithoutScopes()->withoutEagerLoads()
+            ->where(['$expr' => ['$eq' => ['$'.$field, ['$literal' => $key]]]]);
+    }
+
+    /** @internal Auto Sync's inverse ref_id can represent both forms of the same hexadecimal key. */
+    public static function hasKeyTwin(MDModel $record): bool
+    {
+        $key = PendingDeletion::key($record);
+        $twin = match (true) {
+            $key instanceof ObjectId => (string) $key,
+            is_string($key) && strlen($key) === 24 && ctype_xdigit($key) => new ObjectId($key),
+            default => null,
+        };
+
+        return $twin !== null && self::storedQuery($record, $twin)->exists();
+    }
+
+    private static function guardWritableKey(MDModel $record): void
+    {
+        $key = PendingDeletion::key($record);
+        if ((is_string($key) && strlen($key) === 24 && ctype_xdigit($key)) || self::hasKeyTwin($record)) {
+            throw AutoSyncConfigurationException::ambiguousStoredKey($record::class, SyncHelper::toString($key));
+        }
     }
 
     /**
@@ -211,12 +282,15 @@ final class MongoAutoSyncDriver
         }
 
         /** @var MDModel $fresh */
-        $fresh = $record->newQueryWithoutScopes()->findOrFail($record->getKey());
+        $fresh = self::storedQuery($record, PendingDeletion::key($record))->firstOrFail();
 
         return $fresh;
     }
 
-    private function guardForm(MDModel $record, ?Schema $form): void
+    /**
+     * Refuses a form that would save an Auto Sync relationship through ->relationship(), outside Auto Sync.
+     */
+    public function guardForm(MDModel $record, ?Schema $form): void
     {
         if ($form === null) {
             return;

@@ -9,6 +9,7 @@ use Filament\Actions\Testing\TestAction;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Article;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Author;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Category;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Company;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Post;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Product;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\CreateArticle;
@@ -53,6 +54,32 @@ it('searches a referenced relationship, a custom column query, split words, and 
         ->assertCanSeeTableRecords([$engine])->assertCanNotSeeTableRecords([$machine, $secret])
         ->searchTable('hiddenvalue')
         ->assertCountTableRecords(0);
+});
+
+it('searches a raw BSON path and a relationship of a relationship by their full paths', function () {
+    $acme = Company::query()->create(['name' => 'Acme (Labs)']);
+    $globex = Company::query()->create(['name' => 'Globex']);
+    $ada = Author::query()->create(['name' => 'Ada', 'company_id' => (string) $acme->getKey()]);
+    $alan = Author::query()->create(['name' => 'Alan', 'company_id' => (string) $globex->getKey()]);
+    [$turin, $milan, $none] = seedRecords(Post::class, [
+        ['title' => 'One', 'status' => 'draft', 'author_id' => (string) $ada->getKey(), 'metadata' => ['city' => 'Turin']],
+        ['title' => 'Two', 'status' => 'draft', 'author_id' => (string) $alan->getKey(), 'metadata' => ['city' => 'Milan.*']],
+        ['title' => 'Three', 'status' => 'draft'],
+    ]);
+
+    $ids = fn (string $search) => livewire(ListPosts::class)->searchTable($search)->instance()->getTableRecords()->getCollection()->map->getKey()->sort()->values()->all();
+    $keys = fn (Post ...$posts) => collect($posts)->map->getKey()->sort()->values()->all();
+
+    expect($ids('turin'))->toBe($keys($turin))
+        ->and($ids('acme'))->toBe($keys($turin))
+        ->and($ids('globex'))->toBe($keys($milan))
+        // regular expression metacharacters are literal
+        ->and($ids('(labs)'))->toBe($keys($turin))
+        ->and($ids('milan.*'))->toBe($keys($milan))
+        ->and($ids('.*'))->toBe($keys($milan))
+        // split words: every word must match a column
+        ->and($ids('acme turin'))->toBe($keys($turin))
+        ->and($ids('acme milan'))->toBe([]);
 });
 
 it('searches inside the embedded copies of a synchronised relationship', function () {

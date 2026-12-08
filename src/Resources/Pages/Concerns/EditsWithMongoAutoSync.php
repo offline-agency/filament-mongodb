@@ -3,6 +3,7 @@
 namespace OfflineAgency\FilamentMongoDB\Resources\Pages\Concerns;
 
 use Filament\Resources\Pages\EditRecord;
+use Filament\Schemas\Components\Component;
 use Illuminate\Database\Eloquent\Model;
 use OfflineAgency\FilamentMongoDB\AutoSync\MongoAutoSyncDriver;
 use OfflineAgency\FilamentMongoDB\AutoSync\RelationshipPayload;
@@ -13,10 +14,36 @@ use OfflineAgency\MongoAutoSync\Http\Models\MDModel;
  * the instance Filament resolved (and scoped to the tenant). The page record is replaced by the stored state
  * returned by updateWithSync().
  *
+ * Filament saves the ->relationship() components of the form while it reads the form state, before
+ * handleRecordUpdate(): a form that would save an Auto Sync relationship that way is refused before save() and
+ * saveFormComponentOnly() read it. A page that redeclares one of these methods must call parent:: to keep it.
+ *
  * @mixin EditRecord
  */
 trait EditsWithMongoAutoSync
 {
+    public function save(bool $shouldRedirect = true, bool $shouldSendSavedNotification = true): void
+    {
+        $this->refuseRelationshipComponents();
+
+        parent::save($shouldRedirect, $shouldSendSavedNotification);
+    }
+
+    public function saveFormComponentOnly(Component $component): void
+    {
+        $this->refuseRelationshipComponents();
+
+        parent::saveFormComponentOnly($component);
+    }
+
+    private function refuseRelationshipComponents(): void
+    {
+        $record = $this->getRecord();
+
+        /** @var MDModel $record forResource() checks the model class first */
+        MongoAutoSyncDriver::forResource(static::getResource())?->guardForm($record, $this->form);
+    }
+
     /**
      * A select bound to an embedded relationship holds the ids of the embedded copies.
      *

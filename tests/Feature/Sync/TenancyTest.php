@@ -6,6 +6,8 @@
  */
 
 use Filament\Facades\Filament;
+use Illuminate\Validation\ValidationException;
+use OfflineAgency\FilamentMongoDB\AutoSync\RelationshipPayload;
 use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Article;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Category;
@@ -76,4 +78,21 @@ it('refuses a tenant ownership that is not a BelongsTo before writing', function
         ->toThrow(AutoSyncConfigurationException::class, 'not a BelongsTo relationship');
 
     expect(Note::query()->withoutGlobalScopes()->count())->toBe(0);
+});
+
+it('refuses a target of another tenant in every representation', function () {
+    $own = Article::query()->create(['title' => 'Red article', 'status' => 'draft', 'team_id' => (string) $this->red->getKey()]);
+    // Filament's creating() observer assigns the current tenant
+    Filament::setTenant($this->blue);
+    $foreign = Article::query()->create(['title' => 'Blue article', 'status' => 'draft']);
+    Filament::setTenant($this->red);
+    expect((string) rawDocument('articles', $foreign->getKey())['team_id'])->toBe((string) $this->blue->getKey());
+    $category = new Category;
+
+    foreach ([(string) $foreign->getKey(), [['ref_id' => (string) $foreign->getKey()]], json_encode([['ref_id' => (string) $foreign->getKey(), 'title' => 'Blue article']])] as $value) {
+        expect(fn () => RelationshipPayload::build($category, ['articles' => $value], creating: false))->toThrow(ValidationException::class);
+    }
+
+    $documents = json_decode(RelationshipPayload::build($category, ['articles' => json_encode([['ref_id' => (string) $own->getKey(), 'title' => 'Stale']])], creating: false)['articles'], true);
+    expect($documents[0])->toMatchArray(['ref_id' => (string) $own->getKey(), 'title' => 'Red article']);
 });

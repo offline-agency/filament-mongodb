@@ -38,11 +38,11 @@ jobs:
           coverage: none
       - run: composer validate --strict
       - run: composer install --no-interaction --no-progress --prefer-dist
-      - run: vendor/bin/pint --test
-      - run: vendor/bin/phpstan analyse --memory-limit=1G --no-progress
+      - run: composer lint:check
+      - run: composer stan -- --no-progress
 
   tests:
-    name: Pest · PHP ${{ matrix.php }} · Laravel ${{ matrix.laravel }}
+    name: Pest ${{ matrix.pest }} parallel · PHP ${{ matrix.php }} · Laravel ${{ matrix.laravel }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -53,8 +53,10 @@ jobs:
         include:
           - laravel: '12'
             testbench: '^10.0'
+            pest: '4'
           - laravel: '13'
             testbench: '^11.0'
+            pest: '5'
     services:
       mongodb:
         image: mongo:8.0
@@ -71,11 +73,18 @@ jobs:
           php-version: ${{ matrix.php }}
           extensions: mongodb
           coverage: none
-      - name: Resolve Laravel ${{ matrix.laravel }}
-        run: composer update --no-interaction --no-progress --prefer-dist -W "laravel/framework:^${{ matrix.laravel }}.0" "orchestra/testbench:${{ matrix.testbench }}"
+      # Pest 5 requires Symfony Process 8. Laravel 12 and Testbench 10 require Process 7.
+      - name: Set the tooling constraints for the Laravel 12 compatibility run
+        if: matrix.laravel == '12'
+        run: composer require --dev --no-update --no-interaction 'orchestra/testbench:^10.0' 'pestphp/pest:^4.0' 'pestphp/pest-plugin-laravel:^4.0' 'pestphp/pest-plugin-livewire:^4.0'
+      - name: Resolve Laravel ${{ matrix.laravel }} and Pest ${{ matrix.pest }}
+        run: >-
+          composer update --no-interaction --no-progress --prefer-dist --with-all-dependencies
+          "laravel/framework:^${{ matrix.laravel }}.0" "orchestra/testbench:${{ matrix.testbench }}"
+          "pestphp/pest:^${{ matrix.pest }}.0" pestphp/pest-plugin-laravel pestphp/pest-plugin-livewire
       - name: Resolved versions
-        run: composer show laravel/framework filament/filament livewire/livewire mongodb/laravel-mongodb offline-agency/laravel-mongo-auto-sync | grep -E '^(name|versions|source)'
-      - run: vendor/bin/pest
+        run: php scripts/resolved-versions.php laravel/framework filament/filament livewire/livewire mongodb/laravel-mongodb offline-agency/laravel-mongo-auto-sync orchestra/testbench pestphp/pest | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: composer test
         env:
           MONGODB_URI: mongodb://127.0.0.1:27017
 
@@ -99,18 +108,22 @@ jobs:
           extensions: mongodb
           coverage: pcov
       - run: composer install --no-interaction --no-progress --prefer-dist
-      - run: vendor/bin/pest --coverage --coverage-clover=build/coverage/clover.xml
+      - run: composer test:coverage
         env:
           MONGODB_URI: mongodb://127.0.0.1:27017
-      - run: php scripts/verify-coverage.php build/coverage/clover.xml src
       - uses: actions/upload-artifact@v4
         with:
           name: clover
           path: build/coverage/clover.xml
 
   standard-consumer:
-    name: Consumer without Auto Sync
+    name: Consumer without Auto Sync · Filament ${{ matrix.filament }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # the lowest advertised Filament (composer.json) and the latest one Composer resolves
+        filament: ['5.12.1', 'latest']
     services:
       mongodb:
         image: mongo:8.0
@@ -130,6 +143,15 @@ jobs:
       - run: scripts/consumer-standard.sh "$RUNNER_TEMP/standard"
         env:
           MONGODB_URI: mongodb://127.0.0.1:27017
+          FILAMENT_VERSION: ${{ matrix.filament != 'latest' && matrix.filament || '' }}
+      - name: Composer rejects the Filament release below the advertised minimum
+        if: matrix.filament != 'latest'
+        working-directory: ${{ runner.temp }}/standard/consumer
+        run: |
+          if composer require --dry-run --no-interaction --no-security-blocking filament/filament:5.12.0; then
+            echo "filament/filament 5.12.0 was accepted" >&2
+            exit 1
+          fi
 
   blog-consumer:
     name: Blog consumer · Telescope ${{ matrix.profile }}
@@ -159,7 +181,17 @@ jobs:
           extensions: mongodb
           coverage: none
       - run: composer install --no-interaction --no-progress --prefer-dist
-      - run: vendor/bin/pest --testsuite=Release
+      - name: Check out the published Offline Agency action for its integration test
+        uses: actions/checkout@v5
+        with:
+          repository: offline-agency/conventional-release-action
+          ref: ec74df5287edba2bd42e4a1f058948db4168bc2d # v1.0.0
+          path: .release-action
+          persist-credentials: false
+      - run: vendor/bin/pest --parallel --processes=2 --testsuite=Release
+      - run: vendor/bin/pest tests/Integration/ReleaseActionContractTest.php
+        env:
+          OA_RELEASE_SCRIPT: ${{ github.workspace }}/.release-action/scripts/release.py
 
   # the single required check: fails unless every job above succeeded
   ci-ok:
