@@ -1144,6 +1144,20 @@ describe('second review', function () {
             ->and(traces($article))->toBe(['article' => false, 'comments' => 1, 'copies' => ['news.articles', 'tech.primary_articles']]);
     });
 
+    it('refuses a Resource query of another collection before journaling a deletion', function () {
+        $article = linkedArticle('Live', [$this->news], $this->tech, comments: 1);
+        $key = $article->getAttributes()['id'];
+        DB::connection('mongodb')->getDatabase()->selectCollection('archived_articles')->insertOne(['_id' => $key, 'title' => 'Archived', 'status' => 'draft']);
+        ArticleResource::$scope = fn ($query) => $query->from('archived_articles');
+        $row = ArticleResource::getEloquentQuery()->whereKey($key)->sole();
+        expect($row->title)->toBe('Archived');
+
+        expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->delete($row))
+            ->toThrow(AutoSyncConfigurationException::class, 'must query the collection [articles]')
+            ->and(traces($article))->toBe(['article' => true, 'comments' => 1, 'copies' => ['news.articles', 'tech.primary_articles']])
+            ->and(journal())->toBe([]);
+    });
+
     it('keeps the snapshot of a deletion that stopped before its confirmation when the key is reused', function (bool $veto, bool $background) {
         $original = linkedArticle('Original', [$this->news], $this->news, comments: 1);
         $key = $original->getAttributes()['id'];
@@ -1180,6 +1194,13 @@ describe('second review', function () {
             expect($entry['status'])->toBe('not deleted')
                 ->and(array_column($entry['superseded'], 'attributes')[0]['title'])->toBe('Original')
                 ->and(traces($original)['copies'])->toBe(['news.articles', 'news.primary_articles', 'tech.articles', 'tech.primary_articles']);
+
+            // forgetting the entry would also drop the only evidence of the first generation
+            $this->travel(PendingDeletion::DEFAULT_LEASE_SECONDS + 1)->seconds();
+            $this->artisan('filament-mongodb:resume-deletions', ['--forget-not-deleted' => true])->expectsOutputToContain('key is in use')->assertFailed();
+            $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('not deleted')->assertSuccessful();
+            expect(rawEntry()['status'])->toBe('not deleted')
+                ->and(array_column(rawEntry()['superseded'], 'attributes')[0]['title'])->toBe('Original');
 
             return;
         }

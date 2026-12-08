@@ -271,6 +271,12 @@ final class PendingDeletion
 
                 throw IncompleteDeletionException::keyReused($class, self::key($record));
             }
+            if ($forget && is_array($claimed['superseded'] ?? null) && $claimed['superseded'] !== []) {
+                // an earlier generation of this key may have been deleted without its cleanup: keep its snapshot
+                $pending->keepAsNotDeleted();
+
+                throw IncompleteDeletionException::keyReused($class, self::key($record));
+            }
             if ($forget) {
                 $pending->discard();
 
@@ -329,7 +335,8 @@ final class PendingDeletion
                 '$or' => [['lease_until' => null], ['lease_until' => ['$lte' => $now]]],
             ],
             [
-                '$set' => ['operation' => $operation, 'status' => 'resuming', 'source_deleted' => self::sourceDeleted($entry), 'lease_until' => self::leaseUntil(), 'updated_at' => $now],
+                // the confirmation of the delete only ever goes from false to true
+                '$set' => ['operation' => $operation, 'status' => 'resuming', 'lease_until' => self::leaseUntil(), 'updated_at' => $now] + (self::sourceDeleted($entry) ? ['source_deleted' => true] : []),
                 '$inc' => ['attempts' => 1],
             ],
             ['returnDocument' => FindOneAndUpdate::RETURN_DOCUMENT_AFTER, 'typeMap' => self::TYPE_MAP],
