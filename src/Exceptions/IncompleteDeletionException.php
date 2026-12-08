@@ -3,6 +3,7 @@
 namespace OfflineAgency\FilamentMongoDB\Exceptions;
 
 use MongoDB\BSON\ObjectId;
+use OfflineAgency\FilamentMongoDB\AutoSync\PendingDeletion;
 use RuntimeException;
 
 /**
@@ -33,7 +34,7 @@ final class IncompleteDeletionException extends RuntimeException
 
     public static function keyReused(string $model, mixed $key): self
     {
-        return new self(sprintf('The deletion of %s [%s] cannot be resumed because its key is in use by a replacement document. The original journal is retained. Reconcile both generations before resuming.', $model, self::keyLabel($key)));
+        return new self(sprintf('The deletion of %s [%s] cannot be resumed because its key is in use by a replacement document: its cleanup would also remove the replacement\'s children and copies. The original journal entry is retained in %s. Compare its attributes with the replacement, then either delete the replacement outside the panel and run filament-mongodb:resume-deletions, or remove what is left of the original generation by hand and delete that entry.', $model, self::keyLabel($key), PendingDeletion::COLLECTION));
     }
 
     public static function keyTwin(string $model, mixed $key): self
