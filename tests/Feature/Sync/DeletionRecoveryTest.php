@@ -7,6 +7,7 @@
  */
 
 use Filament\Actions\Testing\TestAction;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Queue\NullQueue;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
@@ -27,6 +28,8 @@ use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\CreateArticle;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\EditArticle;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource\Pages\ListArticles;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\CategoryResource;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\CategoryResource\Pages\ListCategories;
 use OfflineAgency\MongoAutoSync\Exceptions\InvalidConfigurationException;
 use OfflineAgency\MongoAutoSync\Jobs\SyncTargetJob;
 
@@ -331,7 +334,7 @@ it('finishes a background removal whose job failed, when the failed job is retri
 
 it('keeps one journal entry per record when two keys have the same string form', function () {
     $driver = MongoAutoSyncDriver::forResource(ArticleResource::class);
-    // laravel-mongodb stores a hexadecimal string id as an ObjectId: that pair cannot coexist; 123 and "123" can
+    // Both numeric keys can be created through Eloquent. TypedKeysTest also covers native BSON imports.
     $number = Article::query()->create(['id' => 123, 'title' => 'Number', 'status' => 'draft']);
     $digits = Article::query()->create(['id' => '123', 'title' => 'Digits', 'status' => 'draft']);
     $generated = Article::query()->create(['title' => 'Generated', 'status' => 'draft']);
@@ -388,6 +391,159 @@ function rawEntry(): array
 
     return journal()[0];
 }
+
+it('cleans the inverse copies of a category deleted from a projected table', function (bool $background) {
+    $article = linkedArticle('Both categories', [$this->news, $this->tech], $this->tech, comments: 0);
+    CategoryResource::$scope = fn ($query) => $query->select(['id', 'name']);
+
+    try {
+        $row = CategoryResource::getEloquentQuery()->whereKey($this->news->getKey())->sole();
+        expect($row->getAttributes())->not->toHaveKey('articles');
+        config()->set('laravel-mongo-auto-sync.use_background_sync', $background);
+        if ($background) {
+            Queue::fake();
+        }
+
+        livewire(ListCategories::class)->callAction(TestAction::make('delete')->table($row))->assertNotified();
+
+        if ($background) {
+            Queue::assertPushed(SyncTargetJob::class);
+            Queue::pushed(SyncTargetJob::class)->each(fn (SyncTargetJob $job) => $job->handle());
+        }
+    } finally {
+        CategoryResource::$scope = null;
+    }
+
+    $stored = rawDocument('articles', $article->getKey());
+    expect(rawDocument('categories', $this->news->getKey()))->toBeNull()
+        ->and(array_map('strval', array_column($stored['categories'], 'ref_id')))->toBe([(string) $this->tech->getKey()])
+        ->and((string) $stored['primary_category']['ref_id'])->toBe((string) $this->tech->getKey())
+        ->and(journal())->toBe([]);
+})->with(['synchronous' => false, 'queued' => true]);
+
+it('resumes a failed cleanup using all the references in a projected source', function () {
+    $article = linkedArticle('Projected journal', [$this->news], $this->tech, comments: 1);
+    $projected = Article::query()->select(['id', 'title'])->whereKey($article->getKey())->sole();
+    expect($projected->getAttributes())->not->toHaveKey('categories');
+    Comment::deleting(fn () => throw new RuntimeException('worker stopped'));
+
+    expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->delete($projected))
+        ->toThrow(RuntimeException::class, 'worker stopped');
+    $snapshot = rawEntry()['attributes'];
+    expect((string) $snapshot['categories'][0]['ref_id'])->toBe((string) $this->news->getKey())
+        ->and((string) $snapshot['primary_category']['ref_id'])->toBe((string) $this->tech->getKey());
+
+    restartApplication();
+    $this->artisan('filament-mongodb:resume-deletions')->assertSuccessful();
+    expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+        ->and(journal())->toBe([]);
+});
+
+it('keeps the selected category id when the Resource has ungrouped OR conditions', function () {
+    // Both Tech records meet the second condition. The earlier one must survive.
+    $selected = Category::query()->create(['name' => 'Selected tech', 'slug' => 'tech']);
+    $selectedKey = $selected->getKey();
+    $archived = Category::query()->create(['name' => 'Archived', 'slug' => 'archive']);
+    CategoryResource::$scope = fn ($query) => $query->where('slug', 'news')->orWhere('slug', 'tech');
+
+    try {
+        $driver = MongoAutoSyncDriver::forResource(CategoryResource::class);
+        expect($driver->delete($selected))->toBeTrue()
+            ->and(fn () => $driver->delete($archived))->toThrow(ModelNotFoundException::class);
+    } finally {
+        CategoryResource::$scope = null;
+    }
+
+    expect(rawDocument('categories', $selectedKey))->toBeNull()
+        ->and(rawDocument('categories', $archived->getKey())['name'])->toBe('Archived')
+        ->and(rawDocument('categories', $this->tech->getKey())['name'])->toBe('Tech')
+        ->and(rawDocument('categories', $this->news->getKey())['name'])->toBe('News')
+        ->and(journal())->toBe([]);
+});
+
+it('removes a synchronous reverse EmbedsOne while preserving a reassigned or unrelated primary category', function () {
+    $linked = linkedArticle('Still linked', [], $this->news, comments: 0);
+    $reassigned = linkedArticle('Reassigned', [], $this->news, comments: 0);
+    $unrelated = linkedArticle('Unrelated', [], $this->tech, comments: 0);
+    $newPrimary = rawDocument('articles', $unrelated->getKey())['primary_category'];
+    expect((string) rawDocument('articles', $linked->getKey())['primary_category']['ref_id'])->toBe((string) $this->news->getKey());
+
+    // The inverse changed after the source snapshot. Removing an old link must compare its current ref_id.
+    Category::deleted(function () use ($reassigned, $newPrimary) {
+        DB::connection('mongodb')->getDatabase()->selectCollection('articles')->updateOne(
+            ['_id' => $reassigned->getAttributes()['id']],
+            ['$set' => ['primary_category' => $newPrimary]],
+        );
+    });
+
+    livewire(ListCategories::class)->callAction(TestAction::make('delete')->table($this->news))->assertNotified();
+
+    expect(rawDocument('articles', $linked->getKey())['primary_category']['ref_id'] ?? null)->toBeNull()
+        ->and(rawDocument('articles', $reassigned->getKey())['primary_category'])->toEqual($newPrimary)
+        ->and(rawDocument('articles', $unrelated->getKey())['primary_category'])->toEqual($newPrimary)
+        ->and(journal())->toBe([]);
+});
+
+it('preserves the original journal and the replacement record when an import reuses a deleted key', function (bool $legacy) {
+    $original = linkedArticle('Original', [$this->news], $this->news, comments: 1);
+    $key = $original->getAttributes()['id'];
+    Comment::deleting(fn () => throw new RuntimeException('interrupted cleanup'));
+    expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->delete($original))
+        ->toThrow(RuntimeException::class, 'interrupted cleanup');
+    $entry = rawEntry();
+    $snapshot = $entry['attributes'];
+    if ($legacy) {
+        $journalCollection = DB::connection('mongodb')->getDatabase()->selectCollection(PendingDeletion::COLLECTION);
+        $journalCollection->deleteOne(['_id' => $entry['_id']]);
+        $entry['_id'] = new ObjectId;
+        unset($entry['source_deleted']);
+        $journalCollection->insertOne($entry);
+    }
+    expect(rawDocument('articles', $key))->toBeNull();
+
+    restartApplication();
+    $collection = DB::connection('mongodb')->getDatabase()->selectCollection('articles');
+    $newPrimary = ['ref_id' => (string) $this->tech->getKey(), 'name' => 'Tech'];
+    $collection->insertOne(['_id' => $key, 'title' => 'Replacement', 'status' => 'draft', 'primary_category' => $newPrimary]);
+    Comment::query()->create(['body' => 'Replacement child', 'article_id' => (string) $key]);
+    $replacement = Article::query()->where('title', 'Replacement')->sole();
+
+    expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->delete($replacement))
+        ->toThrow(IncompleteDeletionException::class, 'key is in use');
+    foreach ([[], ['--forget-not-deleted' => true]] as $options) {
+        $this->artisan('filament-mongodb:resume-deletions', $options)->expectsOutputToContain('key is in use')->assertFailed();
+    }
+
+    expect(rawEntry()['attributes'])->toEqual($snapshot)
+        ->and(rawDocument('articles', $key)['primary_category'])->toEqual($newPrimary)
+        ->and(Comment::query()->where('article_id', (string) $key)->orderBy('body')->pluck('body')->all())
+        ->toBe(['Original 1', 'Replacement child']);
+})->with(['current journal' => false, 'legacy journal with generated ObjectId' => true]);
+
+it('preserves both generations when a deleted listener imports a replacement before cleanup', function (bool $listenerFails) {
+    $original = linkedArticle('First generation', [$this->news], $this->news, comments: 1);
+    Article::deleted(function (Article $deleted) use ($listenerFails) {
+        DB::connection('mongodb')->getDatabase()->selectCollection('articles')->insertOne([
+            '_id' => $deleted->getAttributes()['id'], 'title' => 'Second generation', 'status' => 'draft',
+        ]);
+        Comment::query()->create(['body' => 'New child', 'article_id' => (string) $deleted->getKey()]);
+        if ($listenerFails) {
+            throw new RuntimeException('import hook failed');
+        }
+    });
+
+    expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->delete($original))
+        ->toThrow($listenerFails ? RuntimeException::class : IncompleteDeletionException::class, $listenerFails ? 'import hook failed' : 'key is in use');
+
+    $entry = rawEntry();
+    expect($entry['status'])->toBe('failed')
+        ->and($entry['error'])->toContain('key is in use')
+        ->and($entry['attributes']['title'])->toBe('First generation')
+        ->and(rawDocument('articles', $original->getKey())['title'])->toBe('Second generation')
+        ->and(traces($original))->toBe([
+            'article' => true, 'comments' => 2, 'copies' => ['news.articles', 'news.primary_articles'],
+        ]);
+})->with(['listener returns' => false, 'listener throws' => true]);
 
 describe('ownership of a journal entry', function () {
     it('keeps the entry of a deletion that a resume meets before delete(), and finishes its failed cleanup later', function () {

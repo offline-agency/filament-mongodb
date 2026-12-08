@@ -150,6 +150,24 @@ it('searches, case-insensitively, on a searchable column', function (array $path
         ->assertCountTableRecords(0);
 })->with('paths');
 
+it('distinguishes a quoted place name from separate words and resets the search', function (array $path) {
+    [$exact, $separate, $other] = seedRecords($path['model'], [
+        ['title' => 'Piazza San Marco', 'status' => 'draft'],
+        ['title' => 'Marco a San Polo', 'status' => 'draft'],
+        ['title' => 'Piazza delle Erbe', 'status' => 'draft'],
+    ]);
+
+    livewire($path['list'])
+        ->searchTable('"San Marco"')
+        ->assertCanSeeTableRecords([$exact])
+        ->assertCanNotSeeTableRecords([$separate, $other])
+        ->searchTable("San\u{00A0}Marco")
+        ->assertCanSeeTableRecords([$exact, $separate])
+        ->assertCanNotSeeTableRecords([$other])
+        ->searchTable('')
+        ->assertCanSeeTableRecords([$exact, $separate, $other]);
+})->with('paths');
+
 it('sorts by a column in both directions', function (array $path) {
     $records = seedRecords($path['model'], [['title' => 'm', 'status' => 'draft', 'views' => 20], ['title' => 'z', 'status' => 'draft', 'views' => 3], ['title' => 'a', 'status' => 'draft', 'views' => 100]]);
 

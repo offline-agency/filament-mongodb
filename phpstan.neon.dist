@@ -2,7 +2,7 @@ includes:
     - vendor/larastan/larastan/extension.neon
 
 parameters:
-    level: max
+    level: 10
     paths:
         - src
         # analysis-only classes that use the page traits, so that PHPStan analyses them (see the file)

@@ -20,4 +20,4 @@ if composer show offline-agency/laravel-mongo-auto-sync >/dev/null 2>&1; then
     exit 1
 fi
 php "$root/scripts/resolved-versions.php" offline-agency/filament-mongodb filament/filament mongodb/laravel-mongodb laravel/framework livewire/livewire
-vendor/bin/pest
+vendor/bin/pest --parallel --processes=2

@@ -1,27 +1,31 @@
 # Filament MongoDB
 
-Filament 5 panels on MongoDB, with two paths:
+Build Filament 5 panels on MongoDB with native Eloquent resources or opt into synchronised writes for resources that maintain embedded copies.
 
-- **Standard path.** Resources on `mongodb/laravel-mongodb` models use Filament's own Eloquent flow: forms, validation, policies, queries, notifications and the page lifecycle are Filament's. The package adds one class you opt into, `MongoSearch`, because Filament's table search builds a SQL `LIKE` clause. [`offline-agency/laravel-mongo-auto-sync`](https://github.com/offline-agency/laravel-mongo-auto-sync) is not required and is never loaded.
-- **Sync path (opt-in).** A Resource that implements `SyncsWithMongoAutoSync`, in a panel with `FilamentMongoDBPlugin::make()->autoSync()`, writes through Auto Sync's `storeWithSync()`, `updateWithSync()` and `destroyWithSync()`, so the embedded copies on the target documents stay in sync. Only the write boundary changes. Every other Resource in the same panel keeps the standard path.
+[![View continuous integration results for main](https://github.com/offline-agency/filament-mongodb/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/offline-agency/filament-mongodb/actions/workflows/ci.yml?query=branch%3Amain)
+[![View automated release runs](https://github.com/offline-agency/filament-mongodb/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/offline-agency/filament-mongodb/actions/workflows/release.yml)
+[![Pest 5 parallel tests](https://img.shields.io/badge/Pest_5-parallel-24445c)](#tests-and-quality-gates)
+[![Required source line coverage is 100 percent](https://img.shields.io/badge/coverage_gate-100%25-24445c)](scripts/verify-coverage.php)
+[![Larastan analysis at level 10](https://img.shields.io/badge/Larastan-level_10-24445c)](phpstan.neon.dist)
+[![Laravel Pint code style](https://img.shields.io/badge/code_style-Laravel_Pint-24445c)](pint.json)
 
-## Tested combination
+- [Install the package and register a Filament panel](#installation).
+- [Use native MongoDB models](#standard-path) or [configure synchronised resources](#synchronised-resources).
+- [Recover an interrupted deletion](#recover-an-interrupted-deletion).
+- [Run the tests and quality checks](#tests-and-quality-gates) or [publish and recover releases](#releases).
 
-The package is tested against exactly one combination. The CI runs it on every pull request.
+## Package requirements and test matrix
 
-| Component | Version |
+| Component | Version used by the package or CI |
 | --- | --- |
-| PHP | 8.4, 8.5 (package); 8.6 (blog consumer) |
-| Laravel | 13.44 (lock), 12.74 (CI matrix) |
-| Filament | 5.12.1 (lock and declared minimum), latest 5.x (standard consumer) |
-| Livewire | 4.4.10 |
-| mongodb/laravel-mongodb | 5.12.2, `ext-mongodb` 2.5 |
-| offline-agency/laravel-mongo-auto-sync | `dev-develop#4083c96f5c64193189405c8d8110790a7364f3de` (the typed integer keys fix of [laravel-mongo-auto-sync#102](https://github.com/offline-agency/laravel-mongo-auto-sync/pull/102), not yet in `develop`) |
-| MongoDB server | 8.0 |
+| PHP | 8.4 and 8.5 for package tests, 8.6 for the blog consumer |
+| Laravel and Pest | Laravel 13 with Pest 5 in parallel. Laravel 12 uses Pest 4 for compatibility with its Testbench dependencies. |
+| Filament | 5.12.1 minimum. The standard consumer also resolves the latest compatible 5.x. |
+| MongoDB | MongoDB server 8.0, PHP extension 2.5 and Laravel driver 5.12.2 in the reviewed combination |
+| Livewire | 4.4.10 in the reviewed combination |
+| Optional Auto Sync integration | `dev-develop#4083c96f5c64193189405c8d8110790a7364f3de` supplies typed integer keys. |
 
-Composer requires `filament/filament: ^5.12.1`. Every earlier 5.x release is affected by the Filament security advisories of 28 November 2026 (among them a mounted action authorization bypass), and Composer refuses to install those releases by default. The standard consumer runs on 5.12.1 and on the latest 5.x release, and checks that 5.12.0 is rejected by the constraint itself.
-
-Anything outside this table is untested. The release notes name the exact Auto Sync commit of each release, and `manifest.json` attached to each release lists every resolved version.
+Use the [Composer manifest](composer.json) for installable version constraints. Each [published release](https://github.com/offline-agency/filament-mongodb/releases) includes a `manifest.json` listing its resolved dependency versions and exact Auto Sync revision. The CI job summary records the versions from each matrix run.
 
 ## Installation
 
@@ -62,6 +66,8 @@ If `->autoSync()` is requested and Auto Sync is not installed, the panel refuses
 
 ## Standard path
 
+Use ordinary Filament resources with `mongodb/laravel-mongodb` Eloquent models for forms, validation, policies and notifications. To search a table, pass `MongoSearch::using()` to `searchUsing()`. This generates a MongoDB query for the searchable columns. The optional Auto Sync package is only needed for [synchronised resources](#synchronised-resources).
+
 ```php
 use OfflineAgency\FilamentMongoDB\Tables\MongoSearch;
 
@@ -93,9 +99,9 @@ Column paths, resolved with Filament's own relationship detection (`getRelations
 | `author.name` (referenced relationship) | `whereHas('author', …)` on `name` |
 | `author.company.name` (chain of referenced relationships) | nested `whereHas('author.company', …)` on `name` |
 
-## Sync path: Article / Category
+## Synchronised resources
 
-The models are Auto Sync models: `$items` and `$mongoRelation` as in Auto Sync's documentation.
+Define `$items` and `$mongoRelation` on each Auto Sync model. In this example an article embeds the selected categories, and each category holds an inverse copy of the article. [Auto Sync model documentation](https://github.com/offline-agency/laravel-mongo-auto-sync#readme)
 
 ```php
 class Article extends MDModel
@@ -198,7 +204,7 @@ class EditArticle extends EditRecord
 
 `CategoryResource` is written the same way. A category rename propagates to the `MiniCategory` copies inside the articles.
 
-### What the bridge does at the write boundary
+### Form state and synchronised writes
 
 Filament runs unchanged up to the write:
 
@@ -208,58 +214,81 @@ Filament runs unchanged up to the write:
 - the tenancy `creating` observer;
 - notifications and redirects.
 
-The traits override only `handleRecordCreation()` and `handleRecordUpdate()`. The synced actions only set the action's `using()` process.
+The page traits use `handleRecordCreation()` and `handleRecordUpdate()` for persistence. The edit trait checks relationship components before Filament reads the form state. The synced actions set the action's `using()` process.
 
 - **Partial requests.** Each create or update is a single Auto Sync call with `request_type: partial`.
 - **Omitted key.** A field or relationship absent from the form state (another page, a hidden or non-dehydrated field) is kept as stored. Its target copies are still refreshed.
 - **Unchanged.** Sending the same ids keeps the links.
 - **Explicit clear.** `[]`, `null` or `''` clears the relationship and removes the copies.
-- **Relationship values.** The form holds ids. The bridge reads the selected targets in one query and builds the mini documents Auto Sync expects. For an `EmbedsOne` / `EmbedsMany` relationship with a target, every representation is accepted and resolved the same way: a list of ids (strings, integers or `ObjectId`), one id, a document with `ref_id`, a list of such documents (also keyed by item, as a Repeater holds them), or any of these as a JSON string (a JSON list, object or single id). Only the `ref_id` of a document is read: its other fields are ignored and the copy is rebuilt from the stored target. Duplicates are removed keeping the first occurrence; an `EmbedsOne` with more than one distinct id, an empty or non-scalar reference, and a document without `ref_id` (including an empty JSON object) are errors: the values of such a document are never read as references. A relationship without a target (for example `HasMany` comments) keeps its documents or JSON as sent. The query is the target Resource's `getEloquentQuery()` in the current panel (its tenant scope and your own restrictions), or the target model's query with its global scopes when the panel has no Resource for it. The target Resource is chosen with the same rule as above: a synchronised one wins over a native one. An id outside that query is a validation error on the field, even if the form's options listed it.
-
-  Keys keep their BSON type: the integer `123` and the string `"123"` are two targets, and the copy stores the `ref_id` with the type of the stored target (an `ObjectId` is shown in the form as its hexadecimal string, as before). In JSON (a JSON list, object or string), each id has its own type and is resolved as typed. In form state it has none: Filament's `Select` turns a decimal string without leading zeros into an integer, and the browser sends strings. Such a value therefore matches both the integer and the string key; when the target query holds only one of them, that one is selected, with its stored type (this also repairs a copy that an earlier version stored with the string form of an integer key); when it holds both, the value is ambiguous and refused before writing, with a validation error on the field. Exclude one twin from the target Resource's query, or send JSON, to select it. A string with a leading zero (`"0123"`) is always a string.
 - **No double save.**
   - A form component with `->relationship()` on an Auto Sync relationship is refused before writing, because Filament would save it a second time outside Auto Sync.
   - A field that is neither in `$items` nor in `$mongoRelation` is refused, because Auto Sync would drop it silently.
 - **Errors.** A failed write propagates. Filament shows no success notification.
-- **Vetoed or failed delete.** At the tested commit `destroyWithSync()` removes the target copies and the referenced children before `delete()`, and ignores its result. The bridge therefore deletes in this order:
-  1. It validates the `onParentDelete` policies, as `destroyWithSync()` does.
-  2. It journals the deletion (see below).
-  3. It runs the record's own `delete()`. This fires the same events and Auto Sync observer jobs.
-  4. Only if that succeeds, it calls `destroyWithSync()`, which removes the copies and the children. Its own `delete()` then finds the record gone.
-  5. It checks that no referenced child that the relationship deletes with the record is left (Auto Sync deletes children one by one and ignores a child's `delete()` that a `deleting` listener vetoed). Then it removes the journal entry.
+#### Select values and embedded copies
 
-  A child that is still there makes the deletion incomplete: the record is gone, the bridge throws `IncompleteDeletionException` naming the relationship and the keys of the children left, and the journal entry stays `failed` until a resume completes the cleanup (the bulk action counts that record as failed).
+For `EmbedsOne` and `EmbedsMany` with a target, a form field can hold a single ID, a list of IDs, a document with `ref_id`, or a list of those documents. JSON representations and documents keyed by Repeater item are accepted. IDs may be strings, integers or `ObjectId` values.
 
-  A vetoing or throwing `deleting` listener leaves the record, its copies and its children untouched, and the journal entry is removed. Filament reports a failure, or shows the exception.
+The bridge resolves all selected IDs in one scoped query and rebuilds each mini-document from the stored target. Duplicate IDs keep their first position. An ID outside the target query, a missing or invalid `ref_id`, and multiple distinct IDs for an `EmbedsOne` produce a field error. Target-less relationships accept their documents or JSON as provided.
 
-  A `deleted` listener that throws after the record was deleted does not stop the cleanup: the copies and children are removed, then the exception is rethrown. A soft-deleted record (`SoftDeletes`) is deleted once.
+A BSON integer `123` and a BSON string `"123"` are distinct targets. Typed JSON selects the matching type. Filament may coerce a decimal select value to an integer, so an ordinary form value matches whichever type the target query grants. If both are visible, supply typed JSON or narrow the Resource query. A leading-zero key such as `"0123"` remains a string.
 
-  Soft deletes are covered only by this deletion test. Restore and force-delete actions are refused on synchronised Resources.
-- **Recovering an incomplete delete.** Deleting the record is irreversible, and the cleanup after it can still fail (a child's listener, the queue in background mode, the server, a stopped process). Before `delete()`, the bridge writes an entry to the `filament_mongodb_pending_deletions` collection of the record's own MongoDB connection: model class, key, connection, Resource, stored attributes, `status` (`deleting`, `cleaning`, `resuming`, `failed` or `not deleted`; `pending` for an entry written by an earlier version), `error`, `attempts`, the `operation` that owns it with its `lease_until`, `created_at` and `updated_at`. The entry is removed when the cleanup completes. An entry that remains is a deletion to finish:
+### Delete a synchronised record
 
-  ```bash
-  php artisan filament-mongodb:resume-deletions --dry-run            # list: Model [key] (status, attempts: N) — error
-  php artisan filament-mongodb:resume-deletions                      # finish them, oldest first
-  php artisan filament-mongodb:resume-deletions --connection=tenant  # another MongoDB connection
-  php artisan filament-mongodb:resume-deletions --tenant=acme --tenant=globex  # Auto Sync context_resolver: each tenant's database
-  php artisan filament-mongodb:resume-deletions --forget-not-deleted # also drop the entries kept as `not deleted`
-  ```
+The bridge checks the `onParentDelete` policies, loads the attributes required for cleanup and journals the deletion in the record's MongoDB database. This also applies when a Filament table only selects list columns such as `id` and `title`. The bridge calls the record's own `delete()` so model events, vetoes and Auto Sync queue settings apply.
 
-  With an Auto Sync `context_resolver` (a database per tenant behind one connection name), the entry is written in the tenant's database with the context Auto Sync captures for its jobs (connection, database, tenant), and it is resumed inside that context. The command reads only the databases it is pointed at: without `--tenant` it warns that other tenants are not read.
+After the source is deleted, the bridge records that fact in the journal. It removes the inverse copies and any referenced children configured to be deleted with the source. For example, deleting a category also clears `primary_category` on articles that still refer to that category. It closes the journal after checking the referenced children. In background mode, Laravel processes inverse removals through the queue.
 
-  - Ownership. Each entry is owned by one operation at a time, the deletion that wrote it or the resume that claimed it, for a lease of `filament-mongodb.deletion_lease_seconds` (600 by default; set it in `config/filament-mongodb.php` above the longest deletion you expect, cleanup included). A resume claims an entry with one conditional update, only if the entry is still the one it listed and its lease has expired; otherwise it reports `in progress` (a deletion or another resume is running) or `changed, skipped` (another worker took or finished it). A deletion or resume only closes, or marks as failed, an entry it still owns, so a late worker cannot close a newer operation's entry (it reports `finished, taken over`). Several workers can therefore run the command at the same time. An entry written by an earlier version has no lease and is claimed at once. A deletion takes the entry the same way: while another deletion of the same record, or a resume of its entry, holds the lease, a second deletion is refused before anything is deleted, with `DeletionInProgressException` (in a bulk deletion, that record counts as failed). Without that, a second deletion that a listener vetoes would remove the first one's entry, and leave its cleanup with nothing to resume. A deletion that takes over an entry left by an earlier operation (its lease expired) and is then vetoed keeps that entry as `not deleted` instead of removing it, since the earlier deletion may still delete the record. A deletion that deletes its record after more than half of its lease takes its entry back only if it is still its own, gone, or left by an operation whose lease expired. An operation that holds the entry keeps it. The late deletion still runs the same idempotent cleanup, but it neither closes nor fails the entry.
-  - Identity. The entry's `_id` is the record's class and stored key, with the key's BSON type, so MongoDB's unique `_id` index keeps a single entry per record even when several processes delete the same record at once; an `ObjectId` and its hexadecimal string, or `123` and `"123"`, get separate entries. An entry written by an earlier version keeps its `ObjectId` `_id` and is resumed by it.
-  - `deleting`, `cleaning` or `resuming` with no error, past its lease: the process stopped between the journal and the end of the cleanup. If the record is gone, the cleanup runs again. If it is still stored, it was not deleted, and the entry is kept as `not deleted`, without a lease: a stored record is not proof that the deletion will never happen, since a deletion paused for longer than its lease may still delete it, and stop before its cleanup. Later runs read the record and write nothing while it is stored. Once it is gone, they finish the cleanup. Deleting the record again from the panel replaces the entry. Delete it again if you still want it gone, or run the command with `--forget-not-deleted` to drop these entries, once no deletion of these records can still be paused. A deletion that has deleted its record after more than half of its lease also writes its entry again, as `cleaning`, before its cleanup, unless another operation holds it (see Ownership).
-  - `failed`: the cleanup threw; `error` holds the exception class and message. Fix the cause (for example start the queue), then resume.
-  - Background mode: once the `SyncTargetJob` removals are dispatched, the entry is complete. A job that fails later is in Laravel's failed jobs (`php artisan queue:failed`) and is finished with `php artisan queue:retry`. This needs durable failed-job storage (`queue.failed.driver` other than `null`); the command warns when background sync is on without it, because such a job is then lost. The job reloads the source, so for a deleted record it only removes the copies, and a duplicate retry changes nothing. A dispatch that fails keeps the entry as `failed`.
-  - Resuming rebuilds the record from the journaled attributes, so it works after a restart and with the record gone. It runs `destroyWithSync()` again and, in background mode, dispatches the `SyncTargetJob` removals again. Both are idempotent: Auto Sync removes only the copies and children that still reference the record, and a job for a deleted source only removes copies. A failure keeps the entry, with the new error, and the command exits non-zero. Schedule it (for example hourly) or run it after an incident.
-  - An incomplete deletion (a vetoed child) is resumed like any other failure: while the veto holds, the resume fails again with the same error; once it is lifted, the resume deletes the child and closes the entry.
-  - Cost: one upsert before and one delete after every synchronised deletion, one more upsert when the deletion took more than half of its lease, one upsert when a resume keeps an entry as `not deleted`, and one read per `HasMany` / `HasOne` relationship whose children are deleted with the record (the check that none is left). See the benchmark.
-- **Tenancy.**
-  - With a `BelongsTo` ownership, Filament's own `creating` observer keeps it and the tenant scope applies to the edit and delete lookups.
-  - Any other ownership (for example `BelongsToMany`) is refused before the first write.
-- **Nested resources.** A nested resource (parent record) is refused.
-- **Upstream defect workaround.** At the tested Auto Sync commit, `EmbedsOneOrMany::match()` marks an eager-loaded parent (for example `with('categories')`, which Filament does for a `categories.name` column) as an embedded child. Its `delete()` then becomes a `$pull` on the whole collection and deletes nothing. Before writing, the bridge re-reads such a record by key. A regression test documents the defect.
+- A `deleting` listener can veto the source deletion. Filament reports the failure and the original relationships are preserved.
+- If a `deleted` listener throws after deleting the source, the bridge attempts cleanup before propagating the exception.
+- If a child vetoes deletion, the bridge reports `IncompleteDeletionException` with the relationship and remaining keys. Bulk deletion counts the affected record as failed.
+- The package supports soft deletion. The synchronized Resource refuses restore and force-delete actions.
+
+### Recover an interrupted deletion
+
+Run the preview first. It lists the model, key, status, attempt count and any recorded error.
+
+```bash
+php artisan filament-mongodb:resume-deletions --dry-run
+```
+
+When the cause of the interruption is resolved, resume pending operations in the current database. The command processes the oldest entries first. It reconstructs the source from the journal, so the source can already be gone.
+
+```bash
+php artisan filament-mongodb:resume-deletions
+```
+
+For a named connection, choose `--connection`. When a context resolver switches the database behind a connection name, pass `--tenant` for each database you want to scan. The journal stores the context captured for Auto Sync jobs and replays cleanup inside that context.
+
+```bash
+php artisan filament-mongodb:resume-deletions --connection=tenant
+php artisan filament-mongodb:resume-deletions --tenant=acme --tenant=globex
+```
+
+| What the command reports | What to do |
+| --- | --- |
+| `in progress` or `changed, skipped` | Another operation owns or has updated the entry. Let it finish. |
+| `failed` | Read the saved exception and correct its cause. Run the command again. A vetoed child must allow deletion before cleanup can finish. |
+| `not deleted` | The source is still present after an interrupted operation. Check whether a paused worker can still delete it. Once all such workers are stopped, use `--forget-not-deleted` to discard confirmed abandoned entries. |
+| `IncompleteDeletionException` reports a replacement document or a surviving BSON key twin | Cleanup retains its evidence. Compare the original snapshot, the current record, inverse references and children. Resolve ownership and make identities unambiguous before resuming. `--forget-not-deleted` also preserves a replacement conflict. |
+| `finished` or `finished, taken over` | Cleanup ran. With `finished, taken over`, the newer operation still owns the entry. |
+
+For background sync, configure durable failed-job storage. Once a removal job has been dispatched, Laravel handles subsequent failures. Use `php artisan queue:failed` to inspect failed jobs and `php artisan queue:retry` for the one you want to retry. A queue dispatch failure keeps the deletion journal available.
+
+#### Journal identity and worker leases
+
+`filament_mongodb_pending_deletions` stores the model class and raw BSON key, connection and tenant context, Resource, attributes, operation, status, lease expiry, attempts, timestamps and any error. A durable `source_deleted` marker distinguishes confirmed deletions. The class and typed key identify the entry. The integer `123` and string `"123"` have separate entries. Recovery reads the stored key type. The command also recognises journal entries created by previous versions.
+
+Each operation conditionally claims its entry. An active lease protects it from another deletion or resume. An expired lease can be taken over, and only the owner can close the entry or mark it failed. Configure `filament-mongodb.deletion_lease_seconds` in `config/filament-mongodb.php` above your longest expected deletion, including cleanup. The default is 600 seconds. A duplicate bulk deletion during a valid lease is reported as a failed record.
+
+MongoDB collections created by another client may contain both a BSON string made of 24 hexadecimal characters and a BSON `ObjectId` with that spelling. Synced updates and deletions refuse a literal string key in that format. They also refuse an `ObjectId` with an existing literal string twin because the inverse reference cannot identify which record owns it. Ordinary generated `ObjectId` values and unambiguous custom string keys remain supported.
+
+### Tenant and model connections
+
+With `BelongsTo` tenant ownership, Filament applies its tenant scope to edits and deletes and populates ownership on creation. The bridge refuses other ownership types and nested resources with a parent record.
+
+An Auto Sync target declared on the same connection as the source model follows the source record's actual connection, including `setConnection()`. A target declared on a distinct connection uses its own database. If the panel has a Resource for the target, its `getEloquentQuery()` must select that effective connection and apply the Resource's visibility rules. A connection mismatch raises `AutoSyncConfigurationException` before a write. When the panel has no target Resource, the bridge applies the target model's global scopes on the effective connection.
+
+The bridge also reloads records that Auto Sync marks as embedded children while eager-loading a table column such as `categories.name`. This lets the action address the stored parent document by key.
 
 ### Entry points and limits
 
@@ -267,7 +296,7 @@ The traits override only `handleRecordCreation()` and `handleRecordUpdate()`. Th
 | --- | --- |
 | Create / Edit pages with the traits | Auto Sync |
 | `SyncedDeleteAction` (header, table row) | `destroyWithSync()` |
-| `SyncedDeleteBulkAction` | `destroyWithSync()` per selected record. A partial failure is reported with Filament's bulk failure notification. Refused with `->fetchSelectedRecords(false)` (query delete). On a Resource without Auto Sync, `->fetchSelectedRecords(false)` deletes the selection with Filament's selected records query, as `DeleteBulkAction` does. The notification counts only what was deleted: a count returned by the query (a custom `onDelete()` handler's included) is used within the selection, `false` or an exception is a failure of the whole selection, and any other return value (`true`, `null`) is checked by counting the selected records that remain; if that count fails too, nothing is reported as deleted. |
+| `SyncedDeleteBulkAction` | Deletes each selected record and reports individual failures. Synchronised Resources require fetched records. |
 | Create / Edit pages without the traits | refused while the panel serves |
 | Modal `CreateAction` / `EditAction` (ManageRecords, relation managers), `ReplicateAction`, plain `DeleteAction` / `DeleteBulkAction`, `ForceDelete*`, `Restore*` | refused when mounted or called, before writing |
 | Edit page `save()` and `saveFormComponentOnly()`, modal `EditAction`, when the form has a component with `->relationship()` on an Auto Sync relationship | refused before Filament saves any relationship |
@@ -276,7 +305,9 @@ The traits override only `handleRecordCreation()` and `handleRecordUpdate()`. Th
 | Relation managers of a synchronised Resource | their own record writes are not synchronised; their actions on a synchronised model are refused |
 | Custom actions that call `save()` / `delete()` yourself | not intercepted: call Auto Sync yourself |
 
-How the refusals are installed:
+On a standard Resource, `SyncedDeleteBulkAction::make()->fetchSelectedRecords(false)` uses Filament's selected-records query. An integer result gives the deleted count. A `false` result or exception reports failure. For other results, the bridge counts remaining selected records to work out how many were deleted.
+
+The bridge installs the guards at these Filament entry points.
 
 - **Actions.** The bridge listens to Filament's `ActionCalling` event, which `callMountedAction()` dispatches after authorisation and validation and before the action saves its form relationships or runs its action function. Every way Filament runs an action passes there: modal or not, the exposed helpers such as `mountTableAction()`, nested actions and relation managers.
 - **Edit pages.** `EditsWithMongoAutoSync` checks the form in `save()` and `saveFormComponentOnly()` before Filament's `getState()` saves the relationships. A page that redeclares one of these methods must call `parent::`.
@@ -292,7 +323,7 @@ Embedded and referenced relationships:
 - Not supported in the sync path: editing a target-less embedded relationship from the form (send documents yourself), and `->relationship()` fields on Auto Sync relationships.
 - `updateWithSync()` may reorder the target copies, and it rewrites the copies even when nothing changed (a no-op save costs the same writes as an update; see the benchmark).
 
-## Capabilities: native or bridge
+## Supported operations
 
 Measured by the test suite on a real MongoDB, on both paths where the capability is shared.
 
@@ -305,34 +336,30 @@ Measured by the test suite on a real MongoDB, on both paths where the capability
 | Sort, filters (`SelectFilter`, query filters), pagination | native | native |
 | Table search | bridge (`MongoSearch`) | bridge (`MongoSearch`) |
 | Policies (viewAny, create, update, delete…) | native | native |
-| Referenced `BelongsTo` with `->relationship()`, embedded list via Repeater | native | — |
+| Referenced `BelongsTo` with `->relationship()`, embedded list via Repeater | native | Use a plain field for an Auto Sync relationship. |
 | Relation managers (`HasMany`) | native | native (no sync) |
-| Embedded copies on targets (`EmbedsMany` / `EmbedsOne`) | — | bridge (ids ↔ mini documents) |
+| Embedded copies on targets (`EmbedsMany` / `EmbedsOne`) | Application-managed | The bridge converts form IDs to embedded copies and back. |
 | Tenancy with `BelongsTo` ownership | native | native observer + bridge guard |
 
 ## Tests and quality gates
 
-The tests need a MongoDB server (`MONGODB_URI`, default `mongodb://127.0.0.1:27017`). Each test starts from an empty database.
+From the package checkout, install development dependencies with `composer install`. Use a MongoDB test instance. The suite clears its test databases. Set `MONGODB_URI` to the test server, or use the default `mongodb://127.0.0.1:27017`. The primary suite uses Pest 5 in parallel with separate MongoDB databases for its workers. The Laravel 12 compatibility jobs run the same tests with Pest 4.
 
-```bash
-composer validate --strict
-vendor/bin/pint --test
-vendor/bin/phpstan analyse --memory-limit=1G      # Larastan, level max, all of src/, no baseline
-vendor/bin/pest                                   # Unit, Feature, Release suites
-vendor/bin/pest --coverage --coverage-clover=build/coverage/clover.xml   # needs PCOV or Xdebug
-php scripts/verify-coverage.php build/coverage/clover.xml src            # exact 100% line coverage
-```
+| Check | Command | Passing result |
+| --- | --- | --- |
+| Composer manifest | `composer validate --strict` | Composer validates the manifest and lock. |
+| Laravel Pint | `composer lint:check` | The code follows the project's formatting rules. |
+| Larastan | `composer stan` | PHPStan with Larastan reports zero errors at level 10. |
+| Unit, feature and release tests | `composer test` | All parallel workers complete successfully. |
+| Exact source line coverage | `composer test:coverage` | The combined Clover report covers every executable line in `src/`. |
 
-- `verify-coverage.php` fails unless every PHP file under `src/` appears in the Clover report, including files no test loads.
-- It also fails unless each file reports `covered == total` with no uncovered line, and the project totals equal the sum of the files.
-- It never uses a rounded percentage.
+Coverage requires PCOV or Xdebug in coverage mode. The **100% badge states the required threshold**. The [CI runs on main](https://github.com/offline-agency/filament-mongodb/actions/workflows/ci.yml?query=branch%3Amain) provide the measured result for each commit. Open the coverage job for the covered and total line counts. The [Clover verifier](scripts/verify-coverage.php) checks each source file, its executable lines and the project totals before the workflow passes.
 
-Without a local PCOV, run the coverage job in `docker/php.Dockerfile`:
+To use the repository's [PHP image with PCOV](docker/php.Dockerfile), build it and mount your checkout. The command below assumes that MongoDB is reachable at `host.docker.internal` from the container. Set `MONGODB_URI` to your test server if it uses another address.
 
 ```bash
 docker build -t filament-mongodb-php -f docker/php.Dockerfile docker
-docker run --rm -v "$PWD":/app -e MONGODB_URI=mongodb://host.docker.internal:27017 filament-mongodb-php \
-  sh -c 'vendor/bin/pest --coverage-clover=build/coverage/clover.xml && php scripts/verify-coverage.php build/coverage/clover.xml src'
+docker run --rm -v "$PWD":/app -e MONGODB_URI=mongodb://host.docker.internal:27017 filament-mongodb-php composer test:coverage
 ```
 
 ### Consumers
@@ -368,7 +395,7 @@ docker run --rm -v "$PWD":/app -e MONGODB_URI=mongodb://host.docker.internal:270
 - **Gate.** The Filament path must send the same writes and dispatch the same jobs as the direct call.
 - **Report.** Reads and timings (medians of 3 runs) are recorded in `storage/benchmark/filament-bridge.json`, without thresholds.
 - **Telescope.** The benchmark refuses to run with Telescope recording.
-- **Deletion journal.** The bridge's own bookkeeping on `filament_mongodb_pending_deletions` (one upsert before and one delete after each synchronised deletion) is reported separately, not inside the Auto Sync writes, so the gate still compares like with like.
+- **Deletion journal.** A successful synchronised deletion normally performs three writes on `filament_mongodb_pending_deletions`. It opens the entry, records the source deletion and closes the entry. The benchmark reports these writes separately from the Auto Sync operations.
 
 ### Telescope (blog consumer, dev dependency)
 
@@ -400,47 +427,41 @@ Boot, CRUD and the inverse copies run in every profile.
 
 ## Releases
 
-Every pull request merged into `main` becomes one `vMAJOR.MINOR.PATCH` tag and GitHub release on its exact merge commit, in the order of the merges into `main` and only after CI succeeded on that commit. `.github/workflows/release.yml` does it in three steps.
+A pull request merged into `main` is eligible for one version tag and GitHub Release after CI passes on its exact merge commit. Each release includes the pull request notes and a `manifest.json` with the versions resolved on that commit. See the [package releases](https://github.com/offline-agency/filament-mongodb/releases).
 
-1. **Plan.** `pull_request_target` `closed` into `main`, `merged == true`: the merge commit is `merge_commit_sha`.
-2. **CI and record.** The full CI (`ci.yml`, as a reusable workflow) runs on the merge commit. Its result is stored as the `release/ci` commit status of that commit (`success` or `failure`). Statuses are never updated in place: the effective state is derived from every `release/ci` status of the commit, whatever order concurrent runs posted them in. A maintainer's supersede wins, then any success (a passing rerun is final, and a slow failed run that posts after it changes nothing), then the newest state.
-3. **Reconcile.** One publisher at a time (`concurrency: release-publish`, a running publisher is never cancelled; a newer pending run replaces an older pending one and reconciles its merges too). Dry runs use their own group, so they never replace a pending publisher. It walks `main`'s first-parent history after the last released commit (the highest version tag in `main`; the anchor is `v0.1.0`):
-   - a commit that is not the merge commit of a pull request merged into `main` (a direct push, a pull request into another branch) is skipped;
-   - a merge commit the maintainers superseded (`release/ci` = `error`, see below) is never released and the walk goes past it;
-   - a merge commit whose `release/ci` is not `success` stops the walk: it and every later merge wait, and the run reports `blocked=…` with a `::warning::` annotation;
-   - otherwise it is tagged with the next version for its label (`release:major`, `release:minor`, `release:patch`; patch without a label; two different labels block the walk with an explicit reason), and the release is created with the notes and `manifest.json` (resolved versions and the exact Auto Sync Composer reference).
+### How automatic publication works
 
-   A run for a later merge therefore releases the earlier ones first, or waits for them. Queue arrival order never decides.
+1. A push to `main` starts the [Release workflow](.github/workflows/release.yml). It runs CI against the pushed SHA and records its result in the `release/ci` commit status. When one push introduces several merged pull requests, a closed pull request event also validates each accepted merge below the tip of `main`. Fork contributions follow this process after their pull request is merged.
+2. A single publisher walks the first-parent history of `main` after the highest existing version on that history. It confirms each merged pull request and checks its CI status. Direct pushes and pull requests merged into another branch are skipped. A missing check or an unsuccessful lookup stops publication at that commit.
+3. For an eligible merge, the pull request label determines the next version. Use one of `release:major`, `release:minor` or `release:patch`. With no label the default is patch. Conflicting labels require correction before publication can continue.
+4. For the current push, the workflow reserves the version on the tested SHA and invokes the [Offline Agency Conventional Release action](https://github.com/offline-agency/conventional-release-action/tree/ec74df5287edba2bd42e4a1f058948db4168bc2d). It checks the returned tag, completes the package release notes and attaches the manifest. Earlier eligible merges and interrupted publications are reconciled in merge order.
 
-**Safety.**
+A duplicate run keeps an existing tag on its original commit and completes any missing release or asset. If two publishers encounter a tag conflict, the reconciler reads the tag again before allocating another version. The first release `v0.1.0` anchors the existing history.
 
-- Tags are never moved or deleted. A commit that is an ancestor of an already released commit is never released, so a higher version never lands on an older commit.
-- Tag creation is atomic: the API refuses an existing ref. After a refusal the tag is read again: same commit, reused; another commit, a competing publisher advanced and the walk restarts from the new last release (up to 5 attempts); missing, the run fails as ambiguous.
-- A duplicate event (the same merge delivered twice) finds the commit already tagged and only completes what is missing.
-- An interrupted publication (tag created, release or `manifest.json` missing) is completed by the next run.
+### Preview or resume a release
 
-**Forks.** `pull_request_target` gives the run this repository's token also for a pull request from a fork. It only checks out commits that are already in `main` (the accepted merge commit, then `main` itself), never the pull request head, and pull request title and body are read from the event file as data: they never reach a shell command line.
+Open the [Release runs and manual dispatch form](https://github.com/offline-agency/filament-mongodb/actions/workflows/release.yml) and select **Run workflow**.
 
-**Recovery and dry run.** Actions → Release → Run workflow (`workflow_dispatch`):
+| Operation | Inputs | Outcome |
+| --- | --- | --- |
+| Preview | Enable `dry_run` | Lists planned tags, merge SHAs and any reason for waiting. |
+| Resume an interrupted publication | Leave `sha` empty | Reconciles pending merges and finishes missing release assets. |
+| Recover a missed CI event or transient failure | Set `sha` to the merge commit | Runs CI on that commit, records its outcome and reconciles. |
+| Skip a merge that a later merge fixes | Set `sha` to the failed merge and enable `supersede` | Marks the original merge permanently ineligible for a release so later eligible merges can proceed. |
 
-- `sha` = a merge commit: runs CI on it, records the result, then reconciles. Use it when an event was missed or CI failed for a transient reason.
-- `sha` empty: only reconciles. Use it after an interrupted publication.
-- `sha` = a merge commit and `supersede` = true: no CI runs; the merge is recorded as superseded and never released, and the walk continues with the merges after it. Use it when CI fails deterministically on that commit and a later merge fixes `main`: CI on the old commit can never pass, so without this decision every later merge would wait.
-- `dry_run` = true: records nothing and creates nothing; it lists `vX.Y.Z=<sha> #N (dry run)` for each merge that would be released and the `blocked=` reason, if any.
+A summary that contains `blocked=` identifies the merge and the reason. Wait for pending CI or re-run required checks. Correct conflicting release labels on the pull request, then dispatch with an empty SHA. An explicit maintainer supersede takes precedence over earlier CI outcomes. In its absence, any successful run for that SHA satisfies the CI status check.
 
-Locally, against the GitHub API (`GITHUB_REPOSITORY`, `GITHUB_TOKEN`):
+To preview locally, set `GITHUB_REPOSITORY` and a read-only `GITHUB_TOKEN` that can read commits, pull requests, tags, releases and statuses.
 
 ```bash
 git fetch origin main
 php scripts/release/release.php reconcile --history .git --main origin/main --dry-run
 ```
 
-**Reading a pending release.** `blocked=#N <sha>: CI on the merge commit has not reported yet` means the CI of that merge is still running or its event was missed: wait, or dispatch with that `sha`. `… is failure` means CI failed: if it was transient, re-run the failed run; once `release/ci` is `success`, the next run (or a dispatch without `sha`) releases it and every merge after it, in order. If the failure is real, merge the fix, then dispatch with the failed merge's `sha` and `supersede`: that merge gets no version, the fix and the merges after it are released in order. A labels reason means fixing the labels of that pull request, then dispatching without `sha`.
+The [release test suite](tests/Release) uses local Git repositories and a fake GitHub API. Run `vendor/bin/pest --testsuite=Release` to check version order, incomplete lookups, concurrent publication and recovery.
 
-`vendor/bin/pest --testsuite=Release` exercises these rules with temporary git repositories and a local fake of the GitHub API: anchor at `v0.1.0`, merge order, two concurrent publishers, CI failing then passing, statuses posted in any order (also through the API), a superseded merge, duplicate delivery, interrupted publication, mixed labels, unmerged pull requests and other base branches, a fork-origin pull request, the dry run and the recovery dispatch. Nothing is published by the tests.
-
-`.github/workflows/compatibility.yml` runs weekly and on demand. It runs the blog consumer with Auto Sync updated to the current `develop` and records the tested commit. It is read-only and never releases.
+The [weekly compatibility workflow](.github/workflows/compatibility.yml) tests the blog consumer against Auto Sync's current `develop` branch and records its exact revision.
 
 ## License
 
-MIT
+This package uses the [MIT License](https://opensource.org/license/mit).

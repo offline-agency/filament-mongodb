@@ -41,8 +41,7 @@ use RuntimeException;
 
 const MAX_ATTEMPTS = 5;
 
-// commit statuses read per merge commit: 100 pages of 100, beyond GitHub's own limit of 1000 per context
-const MAX_STATUS_PAGES = 100;
+const MAX_API_PAGES = 100;
 const LABELS = ['release:major' => 'major', 'release:minor' => 'minor', 'release:patch' => 'patch'];
 
 final class ReleaseError extends RuntimeException {}
@@ -60,7 +59,7 @@ interface Remote
     /** The names of the release's assets, or null when the release does not exist. */
     public function releaseAssets(string $tag): ?array;
 
-    public function createRelease(string $tag, string $notes): void;
+    public function ensureRelease(string $tag, string $notes): void;
 
     public function uploadAsset(string $tag, string $path): void;
 
@@ -210,12 +209,14 @@ final class Releaser
 
     public ?string $blocked = null;
 
+    public ?string $actionTag = null;
+
     public function __construct(private readonly Remote $remote, private readonly History $history) {}
 
-    public function reconcile(bool $dryRun = false): void
+    public function reconcile(bool $dryRun = false, ?string $pushSha = null): void
     {
         for ($attempt = 1; $attempt <= MAX_ATTEMPTS; $attempt++) {
-            if ($this->walk($dryRun)) {
+            if ($this->walk($dryRun, $pushSha)) {
                 return;
             }
         }
@@ -226,9 +227,10 @@ final class Releaser
     /**
      * @return bool false when a competing publisher changed the tags: walk again from the new state
      */
-    private function walk(bool $dryRun): bool
+    private function walk(bool $dryRun, ?string $pushSha): bool
     {
         $this->released = [];
+        $this->actionTag = null;
         $this->blocked = null;
         $tags = array_filter($this->remote->tags(), Version::isVersion(...), ARRAY_FILTER_USE_KEY);
         $anchor = $this->lastReleased($tags);
@@ -285,6 +287,14 @@ final class Releaser
                 $tags[$tag] = $sha;
 
                 continue;
+            }
+
+            if ($sha === $pushSha) {
+                // The public action can only publish github.sha on a push. Let it complete this
+                // eligible merge before reconciling later SHAs, under the same publisher lock.
+                $this->actionTag = $tag;
+
+                return true;
             }
 
             if (! $this->remote->createTag($tag, $sha)) {
@@ -345,15 +355,10 @@ final class Releaser
         @mkdir(dirname($asset), recursive: true);
         file_put_contents($asset, json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)."\n");
 
-        if ($present === null) {
-            $this->remote->createRelease($tag, notes($pr() ?? ['title' => $tag, 'number' => '?', 'body' => ''], $manifest));
-            $this->log[] = "release {$tag} created";
-            // read again: a concurrent run may have created the release and uploaded its assets meanwhile
-            $present = $this->remote->releaseAssets($tag) ?? [];
-        }
+        $this->remote->ensureRelease($tag, notes($pr() ?? ['title' => $tag, 'number' => '?', 'body' => ''], $manifest));
 
-        // an existing asset is never replaced
-        if (! in_array('manifest.json', $present, true)) {
+        // Another publisher may have uploaded the asset while the release was being completed.
+        if (! in_array('manifest.json', $this->remote->releaseAssets($tag) ?? [], true)) {
             $this->remote->uploadAsset($tag, $asset);
             $this->log[] = "asset manifest.json uploaded to {$tag}";
         }
@@ -432,7 +437,7 @@ final class GitRemote implements Remote
         return is_file($file) ? array_keys(json_decode((string) file_get_contents($file), true)['assets']) : null;
     }
 
-    public function createRelease(string $tag, string $notes): void
+    public function ensureRelease(string $tag, string $notes): void
     {
         if (getenv('RELEASE_TEST_FAIL_RELEASE') === '1') {
             throw new ReleaseError('Simulated failure while creating the release.');
@@ -508,11 +513,10 @@ final class GitHubRemote implements Remote
 
     public function tags(): array
     {
-        [$status, $refs] = $this->request('GET', "/repos/{$this->repository}/git/matching-refs/tags/v");
-        $this->expect($status, [200], 'list tags');
+        // The tags endpoint returns the peeled commit SHA for both annotated and lightweight tags.
         $tags = [];
-        foreach ($refs as $ref) {
-            $tags[substr($ref['ref'], strlen('refs/tags/'))] = $ref['object']['sha'];
+        foreach ($this->pages("/repos/{$this->repository}/tags?per_page=100", 'tags') as $tag) {
+            $tags[$tag['name']] = $tag['commit']['sha'];
         }
 
         return $tags;
@@ -537,7 +541,17 @@ final class GitHubRemote implements Remote
         }
         $this->expect($status, [200], "read tag {$tag}");
 
-        return $ref['object']['sha'];
+        $object = $ref['object'];
+        while ($object['type'] === 'tag') {
+            [$status, $annotation] = $this->request('GET', "/repos/{$this->repository}/git/tags/{$object['sha']}");
+            $this->expect($status, [200], "peel tag {$tag}");
+            $object = $annotation['object'];
+        }
+        if ($object['type'] !== 'commit') {
+            throw new ReleaseError("Tag {$tag} does not identify a commit.");
+        }
+
+        return $object['sha'];
     }
 
     /** @return array<string, mixed>|null */
@@ -556,13 +570,28 @@ final class GitHubRemote implements Remote
         return $release === null ? null : array_column($release['assets'] ?? [], 'name');
     }
 
-    public function createRelease(string $tag, string $notes): void
+    public function ensureRelease(string $tag, string $notes): void
     {
-        [$status] = $this->request('POST', "/repos/{$this->repository}/releases", ['tag_name' => $tag, 'name' => $tag, 'body' => $notes]);
-        if ($status === 422 && $this->release($tag) !== null) {
-            return; // created by a concurrent rerun
+        $release = $this->release($tag);
+        if ($release === null) {
+            [$status] = $this->request('POST', "/repos/{$this->repository}/releases", ['tag_name' => $tag, 'name' => $tag, 'body' => $notes]);
+            if ($status === 201) {
+                return;
+            }
+            if ($status !== 422 || ($release = $this->release($tag)) === null) {
+                throw new ReleaseError("GitHub API: create release {$tag} answered HTTP {$status}.");
+            }
         }
-        $this->expect($status, [201], "create release {$tag}");
+
+        // Preserve the shared action's generated notes. A retry between this write and the asset
+        // upload keeps the body and adds the lock and PR details exactly once.
+        $body = (string) ($release['body'] ?? '');
+        if (! str_contains($body, $notes)) {
+            [$status] = $this->request('PATCH', "/repos/{$this->repository}/releases/{$release['id']}", [
+                'body' => $notes."\n\n".$body,
+            ]);
+            $this->expect($status, [200], "complete the notes of {$tag}");
+        }
     }
 
     public function uploadAsset(string $tag, string $path): void
@@ -578,11 +607,8 @@ final class GitHubRemote implements Remote
 
     public function pullRequestFor(string $sha): ?array
     {
-        [$status, $pulls] = $this->request('GET', "/repos/{$this->repository}/commits/{$sha}/pulls");
-        $this->expect($status, [200, 404, 422], "list the pull requests of {$sha}");
-
-        foreach ($status === 200 ? $pulls : [] as $pr) {
-            if (($pr['merge_commit_sha'] ?? null) === $sha && ($pr['merged_at'] ?? null) !== null) {
+        foreach ($this->pages("/repos/{$this->repository}/commits/{$sha}/pulls?per_page=100", "pull requests of {$sha}") as $pr) {
+            if (($pr['merge_commit_sha'] ?? null) === $sha && ($pr['merged_at'] ?? null) !== null && ($pr['base']['ref'] ?? null) === 'main') {
                 return $pr + ['merged' => true];
             }
         }
@@ -592,30 +618,32 @@ final class GitHubRemote implements Remote
 
     public function ciState(string $sha): ?string
     {
-        // newest first, at most 100 per page: a maintainer's older supersede can sit on any later page, so every
-        // page is read; a page that cannot be read fails the run before anything is published for this merge
         $states = [];
-        $url = "/repos/{$this->repository}/commits/{$sha}/statuses?per_page=100";
-        for ($page = 1; $url !== null; $page++) {
-            if ($page > MAX_STATUS_PAGES) {
-                throw new ReleaseError("GitHub API: the statuses of {$sha} span more than ".MAX_STATUS_PAGES.' pages: not all read, nothing published.');
+        foreach ($this->pages("/repos/{$this->repository}/commits/{$sha}/statuses?per_page=100", "statuses of {$sha}") as $status) {
+            if (($status['context'] ?? null) === CI_CONTEXT) {
+                $states[] = (string) $status['state'];
             }
-            [$status, $statuses, $headers] = $this->request('GET', $url);
-            $this->expect($status, [200], "read the statuses of {$sha} (page {$page})");
-            if (! is_array($statuses)) {
-                throw new ReleaseError("GitHub API: read the statuses of {$sha} (page {$page}) returned no list.");
-            }
-
-            foreach ($statuses as $commitStatus) {
-                if (($commitStatus['context'] ?? null) === CI_CONTEXT) {
-                    $states[] = (string) $commitStatus['state'];
-                }
-            }
-
-            $url = self::nextPage($headers);
         }
 
         return effectiveState($states);
+    }
+
+    /** @return \Generator<int, array<string, mixed>> */
+    private function pages(string $url, string $what): \Generator
+    {
+        for ($page = 1; $url !== null; $page++) {
+            if ($page > MAX_API_PAGES) {
+                throw new ReleaseError("GitHub API: {$what} span more than ".MAX_API_PAGES.' pages: not all read, nothing published.');
+            }
+            [$status, $items, $headers] = $this->request('GET', $url);
+            $this->expect($status, [200], "read the {$what} (page {$page})");
+            if (! is_array($items) || ! array_is_list($items)) {
+                throw new ReleaseError("GitHub API: read the {$what} (page {$page}) returned no list.");
+            }
+            yield from $items;
+
+            $url = self::nextPage($headers);
+        }
     }
 
     /**
@@ -820,7 +848,7 @@ function main(array $argv): int
         case 'reconcile':
             $releaser = new Releaser(remote(), new History($o['history'] ?? '.git', $o['main'] ?? 'origin/main'));
             try {
-                $releaser->reconcile(array_key_exists('dry-run', $o));
+                $releaser->reconcile(array_key_exists('dry-run', $o), $o['handoff-sha'] ?? null);
             } finally {
                 foreach ($releaser->log as $line) {
                     fwrite(STDERR, $line."\n");
@@ -828,6 +856,9 @@ function main(array $argv): int
             }
             foreach ($releaser->released as $line) {
                 echo $line."\n";
+            }
+            if ($releaser->actionTag !== null) {
+                echo "action_tag={$releaser->actionTag}\n";
             }
             if ($releaser->blocked !== null) {
                 echo "blocked={$releaser->blocked}\n";

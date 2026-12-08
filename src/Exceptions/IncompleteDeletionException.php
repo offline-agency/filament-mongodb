@@ -31,6 +31,16 @@ final class IncompleteDeletionException extends RuntimeException
         ));
     }
 
+    public static function keyReused(string $model, mixed $key): self
+    {
+        return new self(sprintf('The deletion of %s [%s] cannot be resumed because its key is in use by a replacement document. The original journal is retained. Reconcile both generations before resuming.', $model, self::keyLabel($key)));
+    }
+
+    public static function keyTwin(string $model, mixed $key): self
+    {
+        return new self(sprintf('The deletion of %s [%s] has a surviving BSON key twin. Auto Sync cannot distinguish their inverse links. Reconcile the shared references before resuming.', $model, self::keyLabel($key)));
+    }
+
     /**
      * A key as shown in messages: an integer as is, a string JSON-quoted, an ObjectId as its hexadecimal string.
      *

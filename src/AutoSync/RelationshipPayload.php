@@ -9,6 +9,7 @@ use Illuminate\Validation\ValidationException;
 use MongoDB\BSON\ObjectId;
 use MongoDB\BSON\UTCDateTime;
 use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
+use OfflineAgency\MongoAutoSync\Context\SyncContext;
 use OfflineAgency\MongoAutoSync\Helpers\SyncHelper;
 use OfflineAgency\MongoAutoSync\Http\Models\MDModel;
 
@@ -165,7 +166,7 @@ final class RelationshipPayload
             throw AutoSyncConfigurationException::unsupportedRelationshipValue($model::class, $key, 'an EmbedsOne / HasOne relationship takes a single value.');
         }
 
-        return (string) json_encode(self::miniDocuments($relation, $ids, $typed, $errorKey));
+        return (string) json_encode(self::miniDocuments($model, $relation, $ids, $typed, $errorKey));
     }
 
     /**
@@ -243,7 +244,7 @@ final class RelationshipPayload
      *
      * @throws ValidationException when an id matches no target, or both the integer and the string key in form state
      */
-    private static function miniDocuments(array $relation, array $ids, bool $typed, string $errorKey): array
+    private static function miniDocuments(MDModel $source, array $relation, array $ids, bool $typed, string $errorKey): array
     {
         /** @var class-string<MDModel> $targetClass */
         $targetClass = $relation['modelTarget'];
@@ -262,7 +263,7 @@ final class RelationshipPayload
         // The keys are compared with their type: whereKey() would cast them to the model's key type ("123" for
         // 123), while laravel-mongodb keeps the type of a value compared with _id (a 24-hexadecimal string is
         // read as the ObjectId it stands for).
-        $query = self::targetQuery($targetClass);
+        $query = self::targetQuery($source, $targetClass);
         $keyName = $query->getModel()->getKeyName();
         $targets = $query->whereIn(in_array($keyName, ['id', '_id'], true) ? '_id' : $keyName, array_values($lookup))->get()
             ->keyBy(static fn (Model $target): string => self::identity(self::key($target)));
@@ -298,12 +299,23 @@ final class RelationshipPayload
      * @param  class-string<MDModel>  $targetClass
      * @return Builder<covariant Model>
      */
-    private static function targetQuery(string $targetClass): Builder
+    private static function targetQuery(MDModel $source, string $targetClass): Builder
     {
-        // the same choice as for the written record: a synchronised Resource of the target wins over a native one
+        $target = SyncContext::targetModel($source::class, SyncContext::connectionName($source), $targetClass);
         $resource = MongoAutoSyncDriver::resourceFor(null, $targetClass);
+        if ($resource === null) {
+            return $target->newQuery();
+        }
 
-        return $resource === null ? $targetClass::query() : $resource::getEloquentQuery();
+        // A Resource can build its visibility filters using database reads of its own.
+        // Its completed query can grant access only to targets in the collection it queried.
+        $query = $resource::getEloquentQuery();
+        $base = $query->getQuery();
+        if (! $query->getModel() instanceof $targetClass || $base->getConnection() !== $target->getConnection() || $base->from !== $target->getTable()) {
+            throw AutoSyncConfigurationException::targetQueryMismatch($resource, $targetClass, SyncContext::connectionName($target), $target->getTable());
+        }
+
+        return $query;
     }
 
     /**

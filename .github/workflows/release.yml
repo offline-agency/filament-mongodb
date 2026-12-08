@@ -1,11 +1,11 @@
 name: Release
 
 # A merged pull request into main becomes vMAJOR.MINOR.PATCH, in merge order (see README, "Releases").
-#
-# pull_request_target: the run has this repository's token also for a pull request from a fork. It only checks
-# out commits that are already in main (the accepted merge commit, then main itself), never the pull request head,
-# and pull request fields are read from the event file as data.
 on:
+  push:
+    branches: [main]
+  # A single push may introduce multiple PR merge commits. The push validates its tip;
+  # closed events also validate accepted merges below that tip.
   pull_request_target:
     types: [closed]
     branches: [main]
@@ -36,28 +36,32 @@ defaults:
 jobs:
   plan:
     name: Plan
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    if: github.event_name != 'pull_request_target' || github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     outputs:
       release: ${{ steps.plan.outputs.release }}
       sha: ${{ steps.plan.outputs.sha }}
       supersede: ${{ steps.plan.outputs.release == 'true' && inputs.supersede == true }}
     steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: main
-      - uses: shivammathur/setup-php@v2
-        with:
-          php-version: '8.5'
-          coverage: none
       - id: plan
         env:
           DISPATCH_SHA: ${{ inputs.sha }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          sha="$GITHUB_SHA"
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            if [ -n "$DISPATCH_SHA" ]; then printf 'release=true\nsha=%s\n' "$DISPATCH_SHA"; else echo 'release=false'; fi | tee -a "$GITHUB_OUTPUT"
+            sha="$DISPATCH_SHA"
+          elif [ "$GITHUB_EVENT_NAME" = pull_request_target ]; then
+            main_tip=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+            sha="$MERGE_SHA"
+            if [ "$sha" = "$main_tip" ]; then sha=""; fi
+          fi
+          if [ -n "$sha" ]; then
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+            printf 'release=true\nsha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
           else
-            php scripts/release/release.php plan --event "$GITHUB_EVENT_PATH" | tee -a "$GITHUB_OUTPUT"
+            echo 'release=false' >> "$GITHUB_OUTPUT"
           fi
 
   ci:
@@ -94,7 +98,7 @@ jobs:
   publish:
     name: Tag and release in merge order
     needs: [plan, record]
-    if: always() && needs.plan.result == 'success' && (needs.record.result == 'success' || needs.record.result == 'skipped')
+    if: always() && needs.plan.result == 'success' && (github.event_name != 'pull_request_target' || needs.plan.outputs.release == 'true') && (needs.record.result == 'success' || needs.record.result == 'skipped')
     runs-on: ubuntu-latest
     # one publisher at a time; a newer run that replaces a pending one reconciles its merges too. A dry run has its
     # own group: it writes nothing, so it must never replace a pending publisher
@@ -116,7 +120,8 @@ jobs:
         with:
           php-version: '8.5'
           coverage: none
-      - name: Reconcile
+      - name: Reconcile earlier merges and select the release for this push
+        id: prepare
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DRY_RUN: ${{ inputs.dry_run == true }}
@@ -124,4 +129,29 @@ jobs:
           git fetch --no-tags origin main
           flags=()
           if [ "$DRY_RUN" = true ]; then flags+=(--dry-run); fi
-          php scripts/release/release.php reconcile --history .git --main origin/main "${flags[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then flags+=(--handoff-sha "$GITHUB_SHA"); fi
+          plan=$(mktemp)
+          php scripts/release/release.php reconcile --history .git --main origin/main "${flags[@]}" | tee -a "$GITHUB_STEP_SUMMARY" "$plan"
+          sed -n '/^action_tag=v[0-9.]*$/p' "$plan" >> "$GITHUB_OUTPUT"
+
+      - name: Reserve the PR version on the tested commit
+        if: steps.prepare.outputs.action_tag != ''
+        env:
+          RELEASE_TAG: ${{ steps.prepare.outputs.action_tag }}
+        run: bash scripts/release/reserve.sh
+
+      - name: Publish with Offline Agency Conventional Release
+        id: publish
+        if: steps.prepare.outputs.action_tag != ''
+        uses: offline-agency/conventional-release-action@ec74df5287edba2bd42e4a1f058948db4168bc2d # v1.0.0
+
+      - name: Complete release notes and manifest and continue in merge order
+        if: steps.prepare.outputs.action_tag != ''
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED_TAG: ${{ steps.prepare.outputs.action_tag }}
+          PUBLISHED_TAG: ${{ steps.publish.outputs.tag }}
+          ACTION_RESULT: ${{ steps.publish.outputs.result }}
+        run: |
+          [[ "$EXPECTED_TAG" == "$PUBLISHED_TAG" && ( "$ACTION_RESULT" == released || "$ACTION_RESULT" == already-released ) ]]
+          php scripts/release/release.php reconcile --history .git --main origin/main | tee -a "$GITHUB_STEP_SUMMARY"

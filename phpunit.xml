@@ -16,6 +16,9 @@
         <testsuite name="Release">
             <directory>tests/Release</directory>
         </testsuite>
+        <testsuite name="Quality">
+            <directory>tests/Quality</directory>
+        </testsuite>
     </testsuites>
     <source>
         <include>

@@ -8,8 +8,10 @@
 
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
+use MongoDB\BSON\ObjectId;
 use OfflineAgency\FilamentMongoDB\AutoSync\MongoAutoSyncDriver;
 use OfflineAgency\FilamentMongoDB\AutoSync\PendingDeletion;
+use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\AutoSync\DatabasePerTenantResolver;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Article;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models\Category;
@@ -148,6 +150,65 @@ describe('recovering the deletion of the integer key while the string twin lives
         $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('not deleted')->assertSuccessful();
 
         expect(typedTraces(123))->toBe(['article' => true, 'comments' => 1, 'copies' => ['news.articles', 'news.primary_articles']]);
+    });
+});
+
+describe('a literal BSON string and its ObjectId twin', function () {
+    beforeEach(function () {
+        $this->oid = new ObjectId;
+        $this->hex = (string) $this->oid;
+        $this->collection = DB::connection('mongodb')->getDatabase()->selectCollection('articles');
+        $this->collection->insertMany([
+            ['_id' => $this->oid, 'title' => 'ObjectId', 'status' => 'draft'],
+            ['_id' => $this->hex, 'title' => 'String', 'status' => 'draft'],
+        ]);
+        $this->stringDocument = Article::query()->where('title', 'String')->sole();
+        $this->objectDocument = Article::query()->where('title', 'ObjectId')->sole();
+    });
+
+    it('preserves both journal entries and the live twin while downstream references are ambiguous', function (bool $keepString) {
+        $kept = $keepString ? $this->stringDocument : $this->objectDocument;
+        $removed = $keepString ? $this->objectDocument : $this->stringDocument;
+        PendingDeletion::open($kept, ArticleResource::class);
+        PendingDeletion::open($removed, ArticleResource::class);
+        Comment::query()->create(['body' => 'Belongs to the live twin', 'article_id' => $this->hex]);
+        $this->collection->deleteOne(['_id' => $removed->getAttributes()['id']]);
+
+        expect(MongoAutoSyncDriver::isStored($kept))->toBeTrue()
+            ->and(MongoAutoSyncDriver::isStored($removed))->toBeFalse();
+        $this->travel(PendingDeletion::DEFAULT_LEASE_SECONDS + 1)->seconds();
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('BSON key twin')->assertFailed();
+
+        $entries = collect(PendingDeletion::pending())->keyBy(fn (array $entry) => get_debug_type($entry['key']));
+        expect($entries)->toHaveCount(2)
+            ->and($entries[$keepString ? 'string' : ObjectId::class]['status'])->toBe('not deleted')
+            ->and($entries[$keepString ? ObjectId::class : 'string']['status'])->toBe('failed')
+            ->and(rawDocuments('articles')[0]['title'])->toBe($kept->title)
+            ->and(rawDocuments('comments')[0]['body'])->toBe('Belongs to the live twin');
+
+        $this->collection->deleteOne(['_id' => $kept->getAttributes()['id']]);
+        $this->artisan('filament-mongodb:resume-deletions')->assertSuccessful();
+        expect(PendingDeletion::pending())->toBe([])->and(rawDocuments('comments'))->toBe([]);
+    })->with(['literal string survives' => true, 'ObjectId survives' => false]);
+
+    it('refuses writes which the MongoDB driver would direct at the ObjectId twin', function () {
+        $driver = MongoAutoSyncDriver::forResource(ArticleResource::class);
+        expect(fn () => $driver->update($this->stringDocument, ['title' => 'Changed']))
+            ->toThrow(AutoSyncConfigurationException::class, 'literal BSON string')
+            ->and(fn () => $driver->delete($this->stringDocument))
+            ->toThrow(AutoSyncConfigurationException::class, 'literal BSON string')
+            ->and(fn () => $driver->update($this->objectDocument, ['title' => 'Changed']))
+            ->toThrow(AutoSyncConfigurationException::class, 'literal BSON string')
+            ->and(fn () => $driver->delete($this->objectDocument))
+            ->toThrow(AutoSyncConfigurationException::class, 'literal BSON string');
+
+        expect(rawDocuments('articles', ['_id' => $this->oid])[0]['title'])->toBe('ObjectId')
+            ->and(rawDocuments('articles', ['_id' => $this->hex])[0]['title'])->toBe('String')
+            ->and(PendingDeletion::pending())->toBe([]);
+
+        $this->collection->deleteOne(['_id' => $this->hex]);
+        $driver->update($this->objectDocument, ['title' => 'Unambiguous']);
+        expect(rawDocuments('articles', ['_id' => $this->oid])[0]['title'])->toBe('Unambiguous');
     });
 });
 

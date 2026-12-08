@@ -10,6 +10,7 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Http\Request;
+use MongoDB\BSON\ObjectId;
 use OfflineAgency\FilamentMongoDB\Contracts\SyncsWithMongoAutoSync;
 use OfflineAgency\FilamentMongoDB\Exceptions\AutoSyncConfigurationException;
 use OfflineAgency\FilamentMongoDB\FilamentMongoDBPlugin;
@@ -143,6 +144,7 @@ final class MongoAutoSyncDriver
     {
         $this->guardForm($record, $form);
 
+        self::guardWritableKey($record);
         $record = self::writable($record);
 
         // partial: a field or relationship absent from the state (hidden, not dehydrated, other section) is kept
@@ -164,11 +166,24 @@ final class MongoAutoSyncDriver
      */
     public function delete(MDModel $record): bool
     {
-        $record = self::writable($record);
+        self::guardWritableKey($record);
 
         // destroyWithSync() validates these before deleting anything: keep that guarantee with delete() first
         foreach ($record->getMongoRelation() as $relation) {
             SyncHelper::deletesReferencedChildren($relation);
+        }
+
+        // Keep the Resource's visibility constraints and the instance's actual connection. The Resource's
+        // SELECT or embedded eager loads are presentation details and cannot supply a deletion snapshot.
+        $visible = $this->resource::getEloquentQuery()->applyScopes();
+        $snapshot = self::storedQuery($record, PendingDeletion::key($record))
+            ->where(static fn (Builder $query) => $query->mergeConstraintsFrom($visible))
+            ->firstOrFail();
+        if ($record->getParentRelation() !== null) {
+            $record = $snapshot;
+        } else {
+            // Preserve model-specific listeners, relation configuration and target-sync settings.
+            $record->setRawAttributes($snapshot->getAttributes(), sync: true)->unsetRelations();
         }
 
         $pending = PendingDeletion::open($record, $this->resource);
@@ -176,7 +191,9 @@ final class MongoAutoSyncDriver
         try {
             $deleted = $record->delete() === true;
         } catch (Throwable $exception) {
-            if (self::isStored($record)) {
+            // Eloquent marks the instance deleted before firing its deleted listeners. One of those
+            // listeners may already have recreated this key and then thrown.
+            if ($record->exists && ! (method_exists($record, 'trashed') && $record->trashed()) && self::isStored($record)) {
                 $pending->release();
 
                 throw $exception;
@@ -214,7 +231,7 @@ final class MongoAutoSyncDriver
      */
     public static function isStored(MDModel $record): bool
     {
-        $stored = self::storedQuery($record)->first();
+        $stored = self::storedQuery($record, PendingDeletion::key($record))->first();
 
         return $stored instanceof MDModel && ! (method_exists($stored, 'trashed') && $stored->trashed());
     }
@@ -222,12 +239,34 @@ final class MongoAutoSyncDriver
     /**
      * @return Builder<MDModel>
      */
-    private static function storedQuery(MDModel $record): Builder
+    private static function storedQuery(MDModel $record, mixed $key): Builder
     {
         $field = in_array($record->getKeyName(), ['id', '_id'], true) ? '_id' : $record->getKeyName();
 
-        // laravel-mongodb keeps the type of a value compared with _id (only a 24-hexadecimal string becomes an ObjectId)
-        return $record->newQueryWithoutScopes()->where($field, PendingDeletion::key($record));
+        // An expression with a BSON literal keeps a stored string's type, even if it looks like an ObjectId.
+        return $record->newQueryWithoutScopes()->withoutEagerLoads()
+            ->where(['$expr' => ['$eq' => ['$'.$field, ['$literal' => $key]]]]);
+    }
+
+    /** @internal Auto Sync's inverse ref_id can represent both forms of the same hexadecimal key. */
+    public static function hasKeyTwin(MDModel $record): bool
+    {
+        $key = PendingDeletion::key($record);
+        $twin = match (true) {
+            $key instanceof ObjectId => (string) $key,
+            is_string($key) && strlen($key) === 24 && ctype_xdigit($key) => new ObjectId($key),
+            default => null,
+        };
+
+        return $twin !== null && self::storedQuery($record, $twin)->exists();
+    }
+
+    private static function guardWritableKey(MDModel $record): void
+    {
+        $key = PendingDeletion::key($record);
+        if ((is_string($key) && strlen($key) === 24 && ctype_xdigit($key)) || self::hasKeyTwin($record)) {
+            throw AutoSyncConfigurationException::ambiguousStoredKey($record::class, SyncHelper::toString($key));
+        }
     }
 
     /**
@@ -243,7 +282,7 @@ final class MongoAutoSyncDriver
         }
 
         /** @var MDModel $fresh */
-        $fresh = self::storedQuery($record)->firstOrFail();
+        $fresh = self::storedQuery($record, PendingDeletion::key($record))->firstOrFail();
 
         return $fresh;
     }

@@ -19,13 +19,15 @@ it('releases accepted merge commits in order, with write access only where neede
     $release = workflow('release.yml');
     $jobs = $release['jobs'];
 
-    // pull_request_target: the base repository's token also for a fork; only commits already in main are checked out
-    expect($release['on']['pull_request_target'])->toBe(['types' => ['closed'], 'branches' => ['main']])
+    // The pinned public action only publishes a push to the default branch.
+    expect($release['on']['push'])->toBe(['branches' => ['main']])
+        ->and($release['on']['pull_request_target'])->toBe(['types' => ['closed'], 'branches' => ['main']])
+        ->and($jobs['plan']['if'])->toContain('github.event.pull_request.merged == true')
+        ->and($jobs['plan']['steps'][0]['run'])->toContain('if [ "$sha" = "$main_tip" ]; then sha=""; fi')
         ->and($release['on'])->not->toHaveKey('pull_request')
         ->and(array_keys($release['on']['workflow_dispatch']['inputs']))->toBe(['sha', 'supersede', 'dry_run'])
         ->and($release)->not->toHaveKey('concurrency')
         ->and($release['permissions'])->toBe(['contents' => 'read'])
-        ->and($jobs['plan']['if'])->toBe("github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true")
         ->and($jobs['ci']['uses'])->toBe('./.github/workflows/ci.yml')
         ->and($jobs['ci']['with']['ref'])->toBe('${{ needs.plan.outputs.sha }}')
         ->and($jobs['record']['needs'])->toBe(['plan', 'ci'])
@@ -43,10 +45,14 @@ it('releases accepted merge commits in order, with write access only where neede
     }
 
     // never the pull request head: main, or the merge commit through CI
-    foreach (['plan', 'record', 'publish'] as $job) {
+    foreach (['record', 'publish'] as $job) {
         expect($jobs[$job]['steps'][0]['uses'])->toBe('actions/checkout@v5')
             ->and($jobs[$job]['steps'][0]['with']['ref'])->toBe('main');
     }
+    $steps = array_column($jobs['publish']['steps'], null, 'id');
+    expect($steps['prepare']['run'])->toContain('--handoff-sha "$GITHUB_SHA"')
+        ->and($steps['publish']['uses'])->toBe('offline-agency/conventional-release-action@ec74df5287edba2bd42e4a1f058948db4168bc2d')
+        ->and($steps['publish']['if'])->toBe("steps.prepare.outputs.action_tag != ''");
     expect($jobs['publish']['steps'][0]['with']['fetch-depth'])->toBe(0)
         ->and(end($jobs['publish']['steps'])['run'])->toContain('reconcile --history .git --main origin/main');
 

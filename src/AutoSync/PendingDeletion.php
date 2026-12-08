@@ -38,7 +38,9 @@ use Throwable;
  * deletion or another resume owns; an operation only closes or fails the entry while it still owns it, so a late
  * operation never closes a newer one. A record that is still stored is therefore only taken as "not deleted"
  * once the deletion that journaled it has stopped writing for a whole lease, and even then its entry is kept (with
- * that status and no lease): a deletion paused for longer than its lease may still delete the record, and stop
+ * that status and no lease), provided the journal has no confirmation of its deletion. A live document with a
+ * confirmed deletion is a replacement: its children and the original journal must be preserved. A deletion
+ * paused for longer than its lease may still delete the record, and stop
  * before its cleanup. Such an entry is finished once the record is gone, replaced when the record is deleted again,
  * and only dropped on request (resume-deletions --forget-not-deleted). A deletion that deletes its record after its
  * lease expired journals it again before its cleanup.
@@ -50,8 +52,7 @@ use Throwable;
  * With an Auto Sync context_resolver (a database per tenant), the entry is written in the tenant's database and
  * carries the context Auto Sync captures for its jobs (connection, database, tenant); resume() runs inside it.
  *
- * Bookkeeping cost: one upsert before and one delete after every synchronised deletion, plus one read per
- * referenced relationship whose children are deleted with the record (the check that none was left).
+ * A successful deletion writes the journal before the source delete, confirms that delete, then closes the entry.
  */
 final class PendingDeletion
 {
@@ -61,9 +62,9 @@ final class PendingDeletion
 
     private const TYPE_MAP = ['root' => 'array', 'document' => 'array', 'array' => 'array'];
 
-    private readonly ObjectId $operation;
+    private const CLEANUP_STATES = ['cleaning', 'failed'];
 
-    private readonly UTCDateTime $leasedAt;
+    private readonly ObjectId $operation;
 
     /** the _id of the entry: the record's identity, or the ObjectId of an entry journaled by an earlier version */
     private readonly mixed $id;
@@ -74,7 +75,6 @@ final class PendingDeletion
     private function __construct(private readonly MDModel $record, private readonly string $connection, private readonly string $resource, ?ObjectId $operation = null, mixed $id = null)
     {
         $this->operation = $operation ?? new ObjectId;
-        $this->leasedAt = self::now();
         $this->id = $id ?? self::identity($record);
     }
 
@@ -91,8 +91,24 @@ final class PendingDeletion
     {
         $pending = new self($record, $record->getConnectionName() ?? self::defaultConnection(), $resource);
 
-        $taken = $pending->journal('deleting', self::unleased());
+        // Old journals used independent ObjectIds. They cannot collide with the current compound _id,
+        // but a confirmed cleanup for this source still owns its snapshot.
+        $legacy = self::collection($pending->connection)->findOne([
+            '_id' => ['$type' => 'objectId'],
+            ...self::identity($record),
+            '$or' => [['source_deleted' => true], ['status' => ['$in' => self::CLEANUP_STATES]], ['status' => 'resuming', 'error' => ['$type' => 'string']]],
+        ], ['projection' => ['_id' => 1]]);
+        if ($legacy !== null) {
+            throw IncompleteDeletionException::keyReused($record::class, self::key($record));
+        }
+
+        $taken = $pending->journal('deleting', self::availableForDeletion());
         if ($taken === null) {
+            $existing = self::collection($pending->connection)->findOne(['_id' => $pending->id], ['typeMap' => self::TYPE_MAP]);
+            if (is_array($existing) && self::sourceDeleted($existing)) {
+                throw IncompleteDeletionException::keyReused($record::class, self::key($record));
+            }
+
             throw DeletionInProgressException::of($record::class, self::key($record));
         }
         $pending->tookOver = $taken;
@@ -101,18 +117,12 @@ final class PendingDeletion
     }
 
     /**
-     * The record is deleted: its cleanup starts. While the lease of this deletion holds, no resume and no other
-     * deletion took its entry; past half of it (the clocks of two servers may differ), the entry is journaled again,
-     * since another operation may have taken it, or removed it, while this deletion was paused before delete(): the
-     * entry is taken back when it is still this deletion's, gone, or left by another operation whose lease expired.
-     * An operation that holds it keeps it; it finishes the same cleanup, and this deletion then neither closes nor
-     * fails the entry (finish() returns false).
+     * Confirm the source delete before any child or inverse cleanup. A delayed operation may reclaim an
+     * unconfirmed entry after the lease expires. A different operation's confirmed snapshot is preserved.
      */
     public function deleted(): void
     {
-        if (self::now()->toDateTime()->getTimestamp() - $this->leasedAt->toDateTime()->getTimestamp() >= intdiv(self::leaseSeconds(), 2)) {
-            $this->journal('cleaning', ['$or' => [['operation' => $this->operation], ...self::unleased()['$or']]]);
-        }
+        $this->journal('cleaning', ['$or' => [['operation' => $this->operation], self::availableForDeletion()]]);
     }
 
     /**
@@ -160,19 +170,24 @@ final class PendingDeletion
     public function finish(bool $dispatchJobs): bool
     {
         try {
+            if (MongoAutoSyncDriver::isStored($this->record)) {
+                throw IncompleteDeletionException::keyReused($this->record::class, self::key($this->record));
+            }
+            if (MongoAutoSyncDriver::hasKeyTwin($this->record)) {
+                throw IncompleteDeletionException::keyTwin($this->record::class, self::key($this->record));
+            }
+
             $this->record->exists = false;
             // destroyWithSync()'s own delete() then returns without writing or firing events
             $this->record->destroyWithSync();
 
-            if ($dispatchJobs) {
-                self::dispatchTargetRemovals($this->record);
-            }
+            self::removeTargetCopies($this->record, $dispatchJobs);
 
             self::assertNoChildLeft($this->record);
         } catch (Throwable $exception) {
             self::collection($this->connection)->updateOne(
                 $this->owned(),
-                ['$set' => ['status' => 'failed', 'error' => $exception::class.': '.$exception->getMessage(), 'lease_until' => null, 'updated_at' => self::now()]],
+                ['$set' => ['status' => 'failed', 'source_deleted' => true, 'error' => $exception::class.': '.$exception->getMessage(), 'lease_until' => null, 'updated_at' => self::now()]],
             );
 
             throw $exception;
@@ -231,7 +246,7 @@ final class PendingDeletion
         $connection = is_string($entry['connection'] ?? null) ? $entry['connection'] : self::defaultConnection();
 
         // an entry already found "not deleted" whose record is still stored: nothing to write
-        if (! $forget && ($entry['status'] ?? null) === 'not deleted' && MongoAutoSyncDriver::isStored(self::rebuild($class, $connection, $entry))) {
+        if (! $forget && ($entry['status'] ?? null) === 'not deleted' && ! self::sourceDeleted($entry) && MongoAutoSyncDriver::isStored(self::rebuild($class, $connection, $entry))) {
             return 'not deleted';
         }
 
@@ -248,6 +263,13 @@ final class PendingDeletion
         $pending = new self($record, $connection, is_string($claimed['resource'] ?? null) ? $claimed['resource'] : '', $operation, $claimed['_id'] ?? null);
 
         if (MongoAutoSyncDriver::isStored($record)) {
+            if (self::sourceDeleted($claimed)) {
+                // Keep the original error and attributes for the operator. --forget only applies to an
+                // unconfirmed deletion whose source is still present.
+                self::collection($connection)->updateOne($pending->owned(), ['$set' => ['status' => 'failed', 'lease_until' => null]]);
+
+                throw IncompleteDeletionException::keyReused($class, self::key($record));
+            }
             if ($forget) {
                 $pending->discard();
 
@@ -257,6 +279,12 @@ final class PendingDeletion
             $pending->keepAsNotDeleted();
 
             return 'not deleted';
+        }
+
+        if (! self::sourceDeleted($claimed)) {
+            // A crash between deleting the source and writing its confirmation reached recovery. Persist
+            // the observed absence before starting its cleanup, including for a legacy journal.
+            self::collection($connection)->updateOne($pending->owned(), ['$set' => ['source_deleted' => true]]);
         }
 
         return $pending->finish(dispatchJobs: true) ? 'finished' : 'finished, taken over';
@@ -296,10 +324,11 @@ final class PendingDeletion
             [
                 '_id' => $entry['_id'] ?? null,
                 'operation' => $entry['operation'] ?? null,
+                'status' => $entry['status'] ?? null,
                 '$or' => [['lease_until' => null], ['lease_until' => ['$lte' => $now]]],
             ],
             [
-                '$set' => ['operation' => $operation, 'status' => 'resuming', 'lease_until' => self::leaseUntil(), 'updated_at' => $now],
+                '$set' => ['operation' => $operation, 'status' => 'resuming', 'source_deleted' => self::sourceDeleted($entry), 'lease_until' => self::leaseUntil(), 'updated_at' => $now],
                 '$inc' => ['attempts' => 1],
             ],
             ['returnDocument' => FindOneAndUpdate::RETURN_DOCUMENT_AFTER, 'typeMap' => self::TYPE_MAP],
@@ -317,13 +346,27 @@ final class PendingDeletion
     }
 
     /**
-     * The condition of an entry that no operation holds: no lease, or an expired one.
+     * A new deletion may acquire only an unconfirmed snapshot with no active lease.
      *
-     * @return array{'$or': list<array<string, mixed>>}
+     * @return array<string, mixed>
      */
-    private static function unleased(): array
+    private static function availableForDeletion(): array
     {
-        return ['$or' => [['lease_until' => null], ['lease_until' => ['$lte' => self::now()]]]];
+        return [
+            '$or' => [['lease_until' => null], ['lease_until' => ['$lte' => self::now()]]],
+            'source_deleted' => ['$ne' => true],
+            'status' => ['$nin' => self::CLEANUP_STATES],
+            'error' => null,
+        ];
+    }
+
+    /** @param array<mixed> $entry */
+    private static function sourceDeleted(array $entry): bool
+    {
+        // Entries written before the explicit marker recorded confirmation in these cleanup states.
+        $status = $entry['status'] ?? null;
+
+        return ($entry['source_deleted'] ?? false) === true || in_array($status, self::CLEANUP_STATES, true) || ($status === 'resuming' && is_string($entry['error'] ?? null));
     }
 
     /**
@@ -347,6 +390,7 @@ final class PendingDeletion
                         'key' => self::key($this->record),
                         'operation' => $this->operation,
                         'status' => $status,
+                        'source_deleted' => $status === 'cleaning',
                         'lease_until' => self::leaseUntil(),
                         'connection' => $this->connection,
                         'context' => SyncContext::capture($this->record)->toArray(),
@@ -401,12 +445,13 @@ final class PendingDeletion
     }
 
     /**
-     * The background removals the `deleted` observer dispatches; SyncTargetJob reloads the source, so a job for
-     * a deleted source only removes copies, and a duplicate job changes nothing.
+     * Replay missing background jobs, or handle reverse EmbedsOne in foreground mode. Upstream's synchronous
+     * batchHandleSubTarget handles only EmbedsMany. A conditional update also preserves a reassigned inverse.
      */
-    private static function dispatchTargetRemovals(MDModel $record): void
+    private static function removeTargetCopies(MDModel $record, bool $dispatchJobs): void
     {
-        if (! config('laravel-mongo-auto-sync.use_background_sync') || ! $record->targetSyncEnabled()) {
+        $background = (bool) config('laravel-mongo-auto-sync.use_background_sync');
+        if (! $record->targetSyncEnabled() || ($background && ! $dispatchJobs)) {
             return;
         }
 
@@ -414,8 +459,18 @@ final class PendingDeletion
             $isEmbedded = SyncHelper::is_EO($relation['type'] ?? null) || SyncHelper::is_EM($relation['type'] ?? null);
             $removed = SyncHelper::refIds($record->getAttributes()[$method] ?? null);
 
-            if ($isEmbedded && SyncHelper::hasTarget($relation) && $removed !== []) {
+            if (! $isEmbedded || ! SyncHelper::hasTarget($relation) || $removed === []) {
+                continue;
+            }
+            if ($background) {
                 SyncTargetJob::dispatchFor($record, $method, $relation, [], $removed);
+            } elseif (SyncHelper::is_EO($relation['typeOnTarget'] ?? null)) {
+                $inverse = SyncHelper::toString($relation['methodOnTarget']);
+                $target = SyncContext::targetModel($record::class, SyncContext::connectionName($record), SyncHelper::toString($relation['modelTarget']));
+                $target->newQuery()
+                    ->whereIn('id', $removed)
+                    ->whereIn($inverse.'.ref_id', SyncHelper::idVariants(self::key($record)))
+                    ->update([$inverse => null]);
             }
         }
     }

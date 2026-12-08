@@ -18,6 +18,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Kirschbaum\PowerJoins\PowerJoinsServiceProvider;
 use Livewire\LivewireServiceProvider;
+use MongoDB\Database;
 use MongoDB\Laravel\Connection;
 use MongoDB\Laravel\MongoDBServiceProvider;
 use OfflineAgency\FilamentMongoDB\FilamentMongoDBServiceProvider;
@@ -34,6 +35,8 @@ use RyanChandler\BladeCaptureDirective\BladeCaptureDirectiveServiceProvider;
  */
 abstract class TestCase extends Orchestra
 {
+    private ?Database $testDatabase = null;
+
     protected function getPackageProviders($app): array
     {
         return array_values(array_filter([
@@ -76,7 +79,9 @@ abstract class TestCase extends Orchestra
 
     public static function databaseName(): string
     {
-        return 'filament_mongodb_testing'.(getenv('TEST_TOKEN') ?: '');
+        $token = getenv('UNIQUE_TEST_TOKEN') ?: getenv('TEST_TOKEN');
+
+        return 'filament_mongodb_testing'.($token === false ? '' : '_'.substr(hash('sha256', $token), 0, 16));
     }
 
     protected function setUp(): void
@@ -85,12 +90,22 @@ abstract class TestCase extends Orchestra
 
         /** @var Connection $connection */
         $connection = DB::connection('mongodb');
-        $connection->getDatabase()->drop();
+        $this->testDatabase = $connection->getDatabase();
+        $this->testDatabase->drop();
 
         foreach ([Models\Article::class, Models\Category::class, Models\Post::class, Models\Product::class, Models\Gadget::class, Models\Note::class, Models\Author::class] as $model) {
             Gate::policy($model, EditorPolicy::class);
         }
 
         Filament::setCurrentPanel(Filament::getPanel('admin'));
+    }
+
+    protected function tearDown(): void
+    {
+        try {
+            $this->testDatabase?->drop();
+        } finally {
+            parent::tearDown();
+        }
     }
 }

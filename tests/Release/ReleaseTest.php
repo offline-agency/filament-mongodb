@@ -5,6 +5,8 @@
  * against a local fake of the GitHub REST API for the HTTP adapter.
  */
 
+require_once __DIR__.'/../Support/ReleaseFixtures.php';
+
 const RELEASE_SCRIPT = __DIR__.'/../../scripts/release/release.php';
 
 /**
@@ -18,18 +20,6 @@ function runRelease(array $args, array $env = []): array
     $err = stream_get_contents($pipes[2]);
 
     return [proc_close($process), $out, $err];
-}
-
-function runGit(string $dir, string ...$args): string
-{
-    $process = proc_open(array_merge(['git', '-C', $dir], $args), [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
-    $out = stream_get_contents($pipes[1]);
-    $err = stream_get_contents($pipes[2]);
-    if (proc_close($process) !== 0) {
-        throw new RuntimeException("git {$args[0]}: {$err}");
-    }
-
-    return trim($out);
 }
 
 function prEvent(array $pullRequest, string $action = 'closed'): string
@@ -527,35 +517,6 @@ describe('notes and manifest', function () {
 });
 
 /**
- * Starts the fake GitHub API (tests/Release/fake-github.php) on a free port.
- *
- * @return array{0: resource, 1: string, 2: array<string, string>}
- */
-function fakeGitHub(string $race = '', array $env = []): array
-{
-    $state = tempnam(sys_get_temp_dir(), 'github');
-    unlink($state);
-    $socket = stream_socket_server('tcp://127.0.0.1:0');
-    $port = (int) substr((string) stream_socket_get_name($socket, false), strlen('127.0.0.1:'));
-    fclose($socket);
-    $server = proc_open([PHP_BINARY, '-S', "127.0.0.1:{$port}", __DIR__.'/fake-github.php'], [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, null, ['FAKE_GITHUB_STATE' => $state, 'FAKE_GITHUB_RACE' => $race] + $env + getenv());
-
-    set_error_handler(fn () => true); // connection refused while the server starts
-    try {
-        for ($i = 0; $i < 100 && ($connection = stream_socket_client("tcp://127.0.0.1:{$port}", timeout: 0.1)) === false; $i++) {
-            usleep(50_000);
-        }
-    } finally {
-        restore_error_handler();
-    }
-    if (is_resource($connection ?? null)) {
-        fclose($connection);
-    }
-
-    return [$server, $state, ['GITHUB_API_URL' => "http://127.0.0.1:{$port}", 'GITHUB_REPOSITORY' => 'acme/pkg', 'GITHUB_TOKEN' => 'test-token', 'RELEASE_GIT_REMOTE' => '']];
-}
-
-/**
  * The fake API with the pull requests of a local history.
  */
 function githubWithHistory(array $repo, array $env = []): array
@@ -627,6 +588,66 @@ describe('GitHub API adapter', function () {
 
         [$code, $out, $err] = reconcileWithApi($this->repo, $this->env);
         expect($code)->toBe(0)->and($out)->toBe('')->and($err)->toContain('last release in main: v0.1.1');
+    });
+
+    it('stops at an unsuccessful PR lookup and releases both merges after recovery', function (int $failure) {
+        seedStatuses($this->state, $this->a, [ciStatus('success')]);
+        seedStatuses($this->state, $this->b, [ciStatus('success')]);
+        $state = json_decode(file_get_contents($this->state), true);
+        $state['failing_pull_pages'][$this->a][1] = $failure;
+        file_put_contents($this->state, json_encode($state));
+
+        [$code, , $error] = reconcileWithApi($this->repo, $this->env);
+        $state = json_decode(file_get_contents($this->state), true);
+        expect($code)->toBe(1)->and($error)->toContain("HTTP {$failure}")
+            ->and($state['refs'])->toBe([])->and($state['releases'])->toBe([]);
+
+        unset($state['failing_pull_pages']);
+        file_put_contents($this->state, json_encode($state));
+        expect(reconcileWithApi($this->repo, $this->env)[1])->toBe("v0.1.0={$this->a} #7\nv0.1.1={$this->b} #8\n")
+            ->and(reconcileWithApi($this->repo, $this->env)[1])->toBe('');
+    })->with([404, 422]);
+
+    it('follows PR pagination before declaring an eligible commit to be a direct push', function () {
+        runRelease(['record', '--sha', $this->a, '--result', 'success'], $this->env);
+        $state = json_decode(file_get_contents($this->state), true);
+        $unmerged = ['merge_commit_sha' => null, 'merged_at' => null, 'commits' => [$this->a]];
+        $state['pulls'] = [...array_fill(0, 100, $unmerged), ...$state['pulls']];
+        $state['failing_pull_pages'][$this->a][2] = 502;
+        file_put_contents($this->state, json_encode($state));
+
+        [$code, , $error] = reconcileWithApi($this->repo, $this->env);
+        $state = json_decode(file_get_contents($this->state), true);
+        expect($code)->toBe(1)->and($error)->toContain('(page 2) answered HTTP 502')->and($state['refs'])->toBe([]);
+        unset($state['failing_pull_pages']);
+        file_put_contents($this->state, json_encode($state));
+
+        expect(reconcileWithApi($this->repo, $this->env)[1])->toStartWith("v0.1.0={$this->a} #7")
+            ->and(json_decode(file_get_contents($this->state), true)['pull_pages_read'][$this->a])->toBe([1, 2, 1, 2]);
+    });
+
+    it('only hands the current eligible PR to the action and resumes past its annotated tag', function () {
+        seedStatuses($this->state, $this->b, [ciStatus('success')]);
+        expect(reconcileWithApi($this->repo, $this->env, ['--handoff-sha', $this->b])[1])->toStartWith("blocked=#7 {$this->a}");
+
+        seedStatuses($this->state, $this->a, [ciStatus('success')]);
+        expect(reconcileWithApi($this->repo, $this->env, ['--handoff-sha', $this->b])[1])->toBe("v0.1.0={$this->a} #7\naction_tag=v0.1.1\n");
+        $state = json_decode(file_get_contents($this->state), true);
+        expect($state['refs'])->toBe(['v0.1.0' => $this->a]);
+
+        $annotation = str_repeat('a', 40);
+        $state['refs']['v0.1.1'] = $annotation;
+        $state['annotations'][$annotation] = $this->b;
+        $state['releases']['v0.1.1'] = ['id' => 17, 'body' => 'Generated release notes', 'upload_url' => $this->env['GITHUB_API_URL'].'/uploads/v0.1.1/assets{?name}'];
+        file_put_contents($this->state, json_encode($state));
+
+        expect(reconcileWithApi($this->repo, $this->env)[0])->toBe(0);
+        $state = json_decode(file_get_contents($this->state), true);
+        expect(array_keys($state['releases']))->toBe(['v0.1.0', 'v0.1.1'])
+            ->and($state['releases']['v0.1.1']['body'])->toContain('## Change 8 (#8)', 'Generated release notes')
+            ->and(json_decode($state['assets']['v0.1.1']['manifest.json'], true)['auto_sync_ref'])->toBe('dev-develop#pr-8');
+        expect(reconcileWithApi($this->repo, $this->env)[1])->toBe('')
+            ->and(json_decode(file_get_contents($this->state), true)['releases'])->toBe($state['releases']);
     });
 
     it('reads every release/ci status of a commit through the API, not only the newest', function () {
