@@ -21,10 +21,8 @@ it('releases accepted merge commits in order, with write access only where neede
 
     // The pinned public action only publishes a push to the default branch.
     expect($release['on']['push'])->toBe(['branches' => ['main']])
-        ->and($release['on']['pull_request_target'])->toBe(['types' => ['closed'], 'branches' => ['main']])
-        ->and($jobs['plan']['if'])->toContain('github.event.pull_request.merged == true')
-        ->and($jobs['plan']['steps'][0]['run'])->toContain('if [ "$sha" = "$main_tip" ]; then sha=""; fi')
-        ->and($release['on'])->not->toHaveKey('pull_request')
+        // GitHub restricts pull_request_target on public repositories: a run would fail at startup
+        ->and(array_keys($release['on']))->toBe(['push', 'workflow_dispatch'])
         ->and(array_keys($release['on']['workflow_dispatch']['inputs']))->toBe(['sha', 'supersede', 'dry_run'])
         ->and($release)->not->toHaveKey('concurrency')
         ->and($release['permissions'])->toBe(['contents' => 'read'])

@@ -267,7 +267,7 @@ final class Releaser
             }
             if ($state !== 'success') {
                 $this->blocked = "#{$number} {$sha}: CI on the merge commit ".($state === null ? 'has not reported yet' : "is {$state}")
-                    .'. This and every later merge wait: re-run the release workflow of that pull request (or run it with workflow_dispatch and this sha) once CI succeeds, or, if a later merge fixes it, run it with this sha and supersede.';
+                    .'. This and every later merge wait: re-run the release workflow of its push (or run it with workflow_dispatch and this sha) once CI succeeds, or, if a later merge fixes it, run it with this sha and supersede.';
 
                 return true;
             }

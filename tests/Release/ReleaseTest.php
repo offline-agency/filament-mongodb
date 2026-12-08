@@ -214,7 +214,7 @@ describe('releases in merge order', function () {
 
         recordCi($repo, $c);
         [$code, $out, $err] = reconcile($repo);
-        expect($code)->toBe(0)->and($out)->toBe("blocked=#11 {$a}: CI on the merge commit has not reported yet. This and every later merge wait: re-run the release workflow of that pull request (or run it with workflow_dispatch and this sha) once CI succeeds, or, if a later merge fixes it, run it with this sha and supersede.\n")
+        expect($code)->toBe(0)->and($out)->toBe("blocked=#11 {$a}: CI on the merge commit has not reported yet. This and every later merge wait: re-run the release workflow of its push (or run it with workflow_dispatch and this sha) once CI succeeds, or, if a later merge fixes it, run it with this sha and supersede.\n")
             ->and($err)->toContain('::warning::Release waiting: #11')
             ->and(remoteTags($repo))->toBe(['v0.1.0' => $repo['base']]);
 
@@ -248,7 +248,7 @@ describe('releases in merge order', function () {
         recordCi($repo, $c);
 
         [, $out] = reconcile($repo);
-        expect($out)->toBe("v0.1.1={$a} #21\nblocked=#22 {$b}: CI on the merge commit is failure. This and every later merge wait: re-run the release workflow of that pull request (or run it with workflow_dispatch and this sha) once CI succeeds, or, if a later merge fixes it, run it with this sha and supersede.\n")
+        expect($out)->toBe("v0.1.1={$a} #21\nblocked=#22 {$b}: CI on the merge commit is failure. This and every later merge wait: re-run the release workflow of its push (or run it with workflow_dispatch and this sha) once CI succeeds, or, if a later merge fixes it, run it with this sha and supersede.\n")
             ->and(array_keys(remoteTags($repo)))->toBe(['v0.1.0', 'v0.1.1']);
 
         recordCi($repo, $b, 'cancelled');
@@ -336,12 +336,12 @@ describe('releases in merge order', function () {
 
     it('recovers a merge whose event was missed with a dispatch for its sha', function () {
         $repo = releaseHistory();
-        $missed = mergePullRequest($repo, 71); // no CI recorded: the pull_request_target event never arrived
+        $missed = mergePullRequest($repo, 71); // no CI recorded: pushed below another merge, or its run never started
         $later = mergePullRequest($repo, 72);
         recordCi($repo, $later);
 
         [, $out] = reconcile($repo);
-        expect($out)->toBe("blocked=#71 {$missed}: CI on the merge commit has not reported yet. This and every later merge wait: re-run the release workflow of that pull request (or run it with workflow_dispatch and this sha) once CI succeeds, or, if a later merge fixes it, run it with this sha and supersede.\n")
+        expect($out)->toBe("blocked=#71 {$missed}: CI on the merge commit has not reported yet. This and every later merge wait: re-run the release workflow of its push (or run it with workflow_dispatch and this sha) once CI succeeds, or, if a later merge fixes it, run it with this sha and supersede.\n")
             ->and(remoteTags($repo))->toHaveCount(1);
 
         // workflow_dispatch with sha: CI runs on it, record, then reconcile

@@ -4,11 +4,9 @@ name: Release
 on:
   push:
     branches: [main]
-  # A single push may introduce multiple PR merge commits. The push validates its tip;
-  # closed events also validate accepted merges below that tip.
-  pull_request_target:
-    types: [closed]
-    branches: [main]
+  # Each push validates its tip. A merge below the tip of a push (several merges pushed at once) has no CI status
+  # and blocks publication until a workflow_dispatch with its sha records one. No pull_request_target: GitHub
+  # restricts it on public repositories, and it would run with write access for pull request events.
   # recovery: run CI for a merge whose event was missed (sha), or only reconcile (no sha); dry_run lists the plan
   workflow_dispatch:
     inputs:
@@ -36,7 +34,6 @@ defaults:
 jobs:
   plan:
     name: Plan
-    if: github.event_name != 'pull_request_target' || github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     outputs:
       release: ${{ steps.plan.outputs.release }}
@@ -46,16 +43,10 @@ jobs:
       - id: plan
         env:
           DISPATCH_SHA: ${{ inputs.sha }}
-          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
-          GH_TOKEN: ${{ github.token }}
         run: |
           sha="$GITHUB_SHA"
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             sha="$DISPATCH_SHA"
-          elif [ "$GITHUB_EVENT_NAME" = pull_request_target ]; then
-            main_tip=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
-            sha="$MERGE_SHA"
-            if [ "$sha" = "$main_tip" ]; then sha=""; fi
           fi
           if [ -n "$sha" ]; then
             [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
@@ -98,7 +89,7 @@ jobs:
   publish:
     name: Tag and release in merge order
     needs: [plan, record]
-    if: always() && needs.plan.result == 'success' && (github.event_name != 'pull_request_target' || needs.plan.outputs.release == 'true') && (needs.record.result == 'success' || needs.record.result == 'skipped')
+    if: always() && needs.plan.result == 'success' && (needs.record.result == 'success' || needs.record.result == 'skipped')
     runs-on: ubuntu-latest
     # one publisher at a time; a newer run that replaces a pending one reconciles its merges too. A dry run has its
     # own group: it writes nothing, so it must never replace a pending publisher
