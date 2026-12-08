@@ -626,6 +626,24 @@ describe('GitHub API adapter', function () {
             ->and(json_decode(file_get_contents($this->state), true)['pull_pages_read'][$this->a])->toBe([1, 2, 1, 2]);
     });
 
+    it('skips a direct push only after every page of its PR lookup answered 200 without its merge', function () {
+        runRelease(['record', '--sha', $this->a, '--result', 'success'], $this->env);
+        runRelease(['record', '--sha', $this->b, '--result', 'success'], $this->env);
+        $state = json_decode(file_get_contents($this->state), true);
+        // A is now a direct push: 101 pull requests contain it, none was merged as A
+        $state['pulls'] = [
+            ...array_fill(0, 101, ['merge_commit_sha' => null, 'merged_at' => null, 'commits' => [$this->a]]),
+            ...array_values(array_filter($state['pulls'], fn (array $pr) => $pr['merge_commit_sha'] !== $this->a)),
+        ];
+        file_put_contents($this->state, json_encode($state));
+
+        [$code, $out] = reconcileWithApi($this->repo, $this->env);
+        $state = json_decode(file_get_contents($this->state), true);
+        expect($code)->toBe(0)->and($out)->toBe("v0.1.0={$this->b} #8\n")
+            ->and($state['pull_pages_read'][$this->a])->toBe([1, 2])
+            ->and(array_keys($state['refs']))->toBe(['v0.1.0']);
+    });
+
     it('only hands the current eligible PR to the action and resumes past its annotated tag', function () {
         seedStatuses($this->state, $this->b, [ciStatus('success')]);
         expect(reconcileWithApi($this->repo, $this->env, ['--handoff-sha', $this->b])[1])->toStartWith("blocked=#7 {$this->a}");

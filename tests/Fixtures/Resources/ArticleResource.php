@@ -2,6 +2,7 @@
 
 namespace OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources;
 
+use Closure;
 use Filament\Actions\BulkActionGroup;
 use Filament\Actions\EditAction;
 use Filament\Actions\ViewAction;
@@ -31,6 +32,16 @@ class ArticleResource extends Resource implements SyncsWithMongoAutoSync
     protected static ?string $slug = 'articles';
 
     protected static ?string $recordTitleAttribute = 'title';
+
+    /** A test hook standing for the scoping an application puts in getEloquentQuery() (projection, tenant connection). */
+    public static ?Closure $scope = null;
+
+    public static function getEloquentQuery(): Builder
+    {
+        $query = parent::getEloquentQuery();
+
+        return self::$scope === null ? $query : (self::$scope)($query);
+    }
 
     public static function form(Schema $schema): Schema
     {

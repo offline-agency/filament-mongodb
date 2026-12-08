@@ -210,6 +210,50 @@ describe('a literal BSON string and its ObjectId twin', function () {
         $driver->update($this->objectDocument, ['title' => 'Unambiguous']);
         expect(rawDocuments('articles', ['_id' => $this->oid])[0]['title'])->toBe('Unambiguous');
     });
+
+    it('checks the presence of each BSON type exactly, with and without its twin', function (bool $string, bool $twin) {
+        $kept = $string ? $this->stringDocument : $this->objectDocument;
+        $other = $string ? $this->objectDocument : $this->stringDocument;
+        if (! $twin) {
+            $this->collection->deleteOne(['_id' => $other->getAttributes()['id']]);
+        }
+
+        expect(MongoAutoSyncDriver::isStored($kept))->toBeTrue()
+            ->and(MongoAutoSyncDriver::hasKeyTwin($kept))->toBe($twin);
+
+        $this->collection->deleteOne(['_id' => $kept->getAttributes()['id']]);
+
+        expect(MongoAutoSyncDriver::isStored($kept))->toBeFalse()
+            ->and(MongoAutoSyncDriver::isStored($other))->toBe($twin)
+            ->and(MongoAutoSyncDriver::hasKeyTwin($kept))->toBe($twin)
+            ->and(rawDocuments('articles'))->toHaveCount($twin ? 1 : 0);
+    })->with(['literal string' => true, 'ObjectId' => false])->with(['with its twin' => true, 'alone' => false]);
+
+    it('resumes the deletion of one type without its twin, and leaves the other type alone when it lives', function (bool $string, bool $twin) {
+        $removed = $string ? $this->stringDocument : $this->objectDocument;
+        $other = $string ? $this->objectDocument : $this->stringDocument;
+        if (! $twin) {
+            $this->collection->deleteOne(['_id' => $other->getAttributes()['id']]);
+        }
+        PendingDeletion::open($removed, ArticleResource::class);
+        $this->collection->deleteOne(['_id' => $removed->getAttributes()['id']]);
+        $this->travel(PendingDeletion::DEFAULT_LEASE_SECONDS + 1)->seconds();
+
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain($twin ? 'BSON key twin' : 'finished')->assertExitCode($twin ? 1 : 0)->run();
+
+        expect(PendingDeletion::pending())->toHaveCount($twin ? 1 : 0)
+            ->and(array_column(rawDocuments('articles'), 'title'))->toBe($twin ? [$other->title] : []);
+    })->with(['literal string' => true, 'ObjectId' => false])->with(['with its twin' => true, 'alone' => false]);
+
+    it('refuses a write on a literal hexadecimal string key even without its twin, before rereading it', function () {
+        $this->collection->deleteOne(['_id' => $this->oid]);
+
+        expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->update($this->stringDocument, ['title' => 'Changed']))
+            ->toThrow(AutoSyncConfigurationException::class, 'literal BSON string')
+            ->and(rawDocuments('articles'))->toHaveCount(1)
+            ->and(rawDocuments('articles')[0]['_id'])->toBe($this->hex)
+            ->and(rawDocuments('articles')[0]['title'])->toBe('String');
+    });
 });
 
 describe('selecting the integer or the string target', function () {
