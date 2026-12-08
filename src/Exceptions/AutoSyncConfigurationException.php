@@ -57,6 +57,11 @@ final class AutoSyncConfigurationException extends LogicException
         return new self("[{$resource}::getEloquentQuery()] must query [{$model}] on the Auto Sync target connection [{$connection}] and collection [{$collection}]. Apply the Resource's visibility filters to that query.");
     }
 
+    public static function resourceQueryMismatch(string $resource, string $model, string $collection): self
+    {
+        return new self("[{$resource}::getEloquentQuery()] must query the collection [{$collection}] of [{$model}] to delete its records through Auto Sync.");
+    }
+
     public static function parentRecord(string $resource): self
     {
         return new self("[{$resource}] is a nested resource: creating a record through its parent relationship is not supported by the Auto Sync bridge.");

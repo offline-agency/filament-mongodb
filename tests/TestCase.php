@@ -25,6 +25,8 @@ use OfflineAgency\FilamentMongoDB\FilamentMongoDBServiceProvider;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Models;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Policies\EditorPolicy;
 use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Providers\TestPanelProvider;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\ArticleResource;
+use OfflineAgency\FilamentMongoDB\Tests\Fixtures\Resources\CategoryResource;
 use OfflineAgency\MongoAutoSync\MongoAutoSyncServiceProvider;
 use Orchestra\Testbench\TestCase as Orchestra;
 use RyanChandler\BladeCaptureDirective\BladeCaptureDirectiveServiceProvider;
@@ -102,6 +104,10 @@ abstract class TestCase extends Orchestra
 
     protected function tearDown(): void
     {
+        // static test hooks of the fixture Resources never leak into the next test
+        ArticleResource::$scope = null;
+        CategoryResource::$scope = null;
+
         try {
             $this->testDatabase?->drop();
         } finally {

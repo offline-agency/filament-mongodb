@@ -182,6 +182,7 @@ final class PendingDeletion
             $this->record->destroyWithSync();
 
             self::removeTargetCopies($this->record, $dispatchJobs);
+            $this->cleanSuperseded();
 
             self::assertNoChildLeft($this->record);
         } catch (Throwable $exception) {
@@ -270,6 +271,12 @@ final class PendingDeletion
 
                 throw IncompleteDeletionException::keyReused($class, self::key($record));
             }
+            if ($forget && is_array($claimed['superseded'] ?? null) && $claimed['superseded'] !== []) {
+                // an earlier generation of this key may have been deleted without its cleanup: keep its snapshot
+                $pending->keepAsNotDeleted();
+
+                throw IncompleteDeletionException::keyReused($class, self::key($record));
+            }
             if ($forget) {
                 $pending->discard();
 
@@ -328,7 +335,8 @@ final class PendingDeletion
                 '$or' => [['lease_until' => null], ['lease_until' => ['$lte' => $now]]],
             ],
             [
-                '$set' => ['operation' => $operation, 'status' => 'resuming', 'source_deleted' => self::sourceDeleted($entry), 'lease_until' => self::leaseUntil(), 'updated_at' => $now],
+                // the confirmation of the delete only ever goes from false to true
+                '$set' => ['operation' => $operation, 'status' => 'resuming', 'lease_until' => self::leaseUntil(), 'updated_at' => $now] + (self::sourceDeleted($entry) ? ['source_deleted' => true] : []),
                 '$inc' => ['attempts' => 1],
             ],
             ['returnDocument' => FindOneAndUpdate::RETURN_DOCUMENT_AFTER, 'typeMap' => self::TYPE_MAP],
@@ -380,26 +388,49 @@ final class PendingDeletion
     private function journal(string $status, array $condition): ?bool
     {
         $now = self::now();
+        $attributes = $this->record->getAttributes();
+        $fields = [
+            'model' => $this->record::class,
+            'key' => self::key($this->record),
+            'operation' => $this->operation,
+            'status' => $status,
+            'source_deleted' => $status === 'cleaning',
+            'lease_until' => self::leaseUntil(),
+            'connection' => $this->connection,
+            'context' => SyncContext::capture($this->record)->toArray(),
+            'resource' => $this->resource,
+            'attributes' => $attributes,
+            'error' => null,
+            'updated_at' => $now,
+        ];
+
+        // An update pipeline: values are literals, never field paths or operators.
+        $literal = static fn (mixed $value): array => ['$literal' => $value];
+        // Taking over the entry of another operation keeps that operation's snapshot. Its deletion may have
+        // removed a different generation of this key (stopped before confirming it), and that generation's copies
+        // are only known from it: the cleanup removes them too, once the key is no longer stored.
+        $takesOverOtherSnapshot = ['$and' => [
+            ['$ne' => [['$type' => '$attributes'], 'missing']],
+            ['$ne' => ['$operation', $literal($this->operation)]],
+            ['$ne' => ['$attributes', $literal($attributes)]],
+        ]];
 
         try {
             $result = self::collection($this->connection)->updateOne(
                 ['_id' => self::identity($this->record)] + $condition,
                 [
-                    '$set' => [
-                        'model' => $this->record::class,
-                        'key' => self::key($this->record),
-                        'operation' => $this->operation,
-                        'status' => $status,
-                        'source_deleted' => $status === 'cleaning',
-                        'lease_until' => self::leaseUntil(),
-                        'connection' => $this->connection,
-                        'context' => SyncContext::capture($this->record)->toArray(),
-                        'resource' => $this->resource,
-                        'attributes' => $this->record->getAttributes(),
-                        'error' => null,
-                        'updated_at' => $now,
-                    ],
-                    '$setOnInsert' => ['attempts' => 0, 'created_at' => $now],
+                    ['$set' => [
+                        'superseded' => ['$cond' => [
+                            $takesOverOtherSnapshot,
+                            ['$concatArrays' => [['$ifNull' => ['$superseded', []]], [[
+                                'operation' => '$operation', 'status' => '$status', 'attributes' => '$attributes', 'updated_at' => '$updated_at',
+                            ]]]],
+                            ['$ifNull' => ['$superseded', '$$REMOVE']],
+                        ]],
+                        'attempts' => ['$ifNull' => ['$attempts', 0]],
+                        'created_at' => ['$ifNull' => ['$created_at', $literal($now)]],
+                    ]],
+                    ['$set' => array_map($literal, $fields)],
                 ],
                 ['upsert' => true],
             );
@@ -412,6 +443,25 @@ final class PendingDeletion
         }
 
         return $result->getUpsertedCount() === 0;
+    }
+
+    /**
+     * Removes the target copies and the children of the earlier generations whose snapshots this entry keeps
+     * (see journal()). Their key is no longer stored, so every copy and child that references it is stale.
+     */
+    private function cleanSuperseded(): void
+    {
+        $entry = self::collection($this->connection)->findOne($this->owned(), ['projection' => ['superseded' => 1], 'typeMap' => self::TYPE_MAP]);
+        $superseded = is_array($entry) && is_array($entry['superseded'] ?? null) ? $entry['superseded'] : [];
+
+        // journal() only keeps a snapshot that differs from the one it writes
+        foreach (array_filter(array_column($superseded, 'attributes'), is_array(...)) as $attributes) {
+            $earlier = self::rebuild($this->record::class, $this->connection, ['attributes' => $attributes]);
+            $earlier->exists = false;
+            $earlier->destroyWithSync();
+            // the `deleted` observer never ran for this snapshot: its background removals are always dispatched
+            self::removeTargetCopies($earlier, dispatchJobs: true);
+        }
     }
 
     /**
@@ -445,8 +495,8 @@ final class PendingDeletion
     }
 
     /**
-     * Replay missing background jobs, or handle reverse EmbedsOne in foreground mode. Upstream's synchronous
-     * batchHandleSubTarget handles only EmbedsMany. A conditional update also preserves a reassigned inverse.
+     * Replay missing background jobs, or handle reverse EmbedsOne in foreground mode: upstream's synchronous
+     * batchHandleSubTarget() (4083c96) returns early unless the inverse is EmbedsMany.
      */
     private static function removeTargetCopies(MDModel $record, bool $dispatchJobs): void
     {
@@ -465,12 +515,14 @@ final class PendingDeletion
             if ($background) {
                 SyncTargetJob::dispatchFor($record, $method, $relation, [], $removed);
             } elseif (SyncHelper::is_EO($relation['typeOnTarget'] ?? null)) {
-                $inverse = SyncHelper::toString($relation['methodOnTarget']);
-                $target = SyncContext::targetModel($record::class, SyncContext::connectionName($record), SyncHelper::toString($relation['modelTarget']));
-                $target->newQuery()
-                    ->whereIn('id', $removed)
-                    ->whereIn($inverse.'.ref_id', SyncHelper::idVariants(self::key($record)))
-                    ->update([$inverse => null]);
+                // what SyncTargetJob does for the background path: removeRelationWithSync() clears the EmbedsOne
+                // only where it still references this record, and touches the target as any other removal
+                $targets = SyncContext::targetModel($record::class, SyncContext::connectionName($record), SyncHelper::toString($relation['modelTarget']))
+                    ->newQuery()->whereIn('id', $removed)->get();
+                foreach ($targets as $target) {
+                    /** @var MDModel $target */
+                    $target->removeRelationWithSync(SyncHelper::toString($relation['methodOnTarget']), SyncHelper::storedKey($record), true, false);
+                }
             }
         }
     }

@@ -309,7 +309,8 @@ final class RelationshipPayload
 
         // A Resource can build its visibility filters using database reads of its own.
         // Its completed query can grant access only to targets in the collection it queried.
-        $query = $resource::getEloquentQuery();
+        // global scopes applied first: one of them may change the queried connection or collection
+        $query = $resource::getEloquentQuery()->applyScopes();
         $base = $query->getQuery();
         if (! $query->getModel() instanceof $targetClass || $base->getConnection() !== $target->getConnection() || $base->from !== $target->getTable()) {
             throw AutoSyncConfigurationException::targetQueryMismatch($resource, $targetClass, SyncContext::connectionName($target), $target->getTable());

@@ -176,6 +176,10 @@ final class MongoAutoSyncDriver
         // Keep the Resource's visibility constraints and the instance's actual connection. The Resource's
         // SELECT or embedded eager loads are presentation details and cannot supply a deletion snapshot.
         $visible = $this->resource::getEloquentQuery()->applyScopes();
+        // only the WHERE constraints are merged below: a query of another collection would select another document
+        if ($visible->getQuery()->from !== $record->getTable()) {
+            throw AutoSyncConfigurationException::resourceQueryMismatch($this->resource, $record::class, $record->getTable());
+        }
         $snapshot = self::storedQuery($record, PendingDeletion::key($record))
             ->where(static fn (Builder $query) => $query->mergeConstraintsFrom($visible))
             ->firstOrFail();

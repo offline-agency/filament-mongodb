@@ -1027,3 +1027,184 @@ describe('a child whose deletion is vetoed', function () {
             ->and(rawEntry()['key'])->toEqual($vetoed->getAttributes()['id']);
     });
 });
+
+describe('second review', function () {
+    /**
+     * The reverse EmbedsOne links of the articles, and the EmbedsMany copies left on the unrelated article.
+     *
+     * @return array<string, mixed>
+     */
+    function reverseLinks(Article $linked, Article $reassigned, Article $unrelated): array
+    {
+        return [
+            'linked' => rawDocument('articles', $linked->getKey())['primary_category'] ?? null,
+            'unrelated categories' => rawDocument('articles', $unrelated->getKey())['categories'] ?? [],
+            'reassigned' => rawDocument('articles', $reassigned->getKey())['primary_category'] ?? null,
+            'unrelated' => rawDocument('articles', $unrelated->getKey())['primary_category'] ?? null,
+        ];
+    }
+
+    it('clears the reverse EmbedsOne of a category deleted from its table, and a replayed cleanup keeps reassigned and unrelated links', function (bool $background) {
+        // only the reverse EmbedsOne links these articles to News: its removal alone touches them
+        $linked = linkedArticle('Linked', [], $this->news, comments: 0);
+        $reassigned = linkedArticle('Reassigned', [], $this->news, comments: 0);
+        $unrelated = linkedArticle('Unrelated', [$this->news], $this->tech, comments: 0);
+        $techPrimary = rawDocument('articles', $unrelated->getKey())['primary_category'];
+        $touched = rawDocument('articles', $linked->getKey())['updated_at'];
+        $this->travel(1)->minutes();
+        $database = DB::connection('mongodb')->getDatabase();
+        $captured = null;
+        // after the snapshot and before the cleanup, another write moves this primary category to Tech
+        Category::deleted(function () use ($database, $reassigned, $techPrimary, &$captured) {
+            $database->selectCollection('articles')->updateOne(['_id' => $reassigned->getAttributes()['id']], ['$set' => ['primary_category' => $techPrimary]]);
+            $captured = $database->selectCollection(PendingDeletion::COLLECTION)->findOne([]);
+        });
+        config()->set('laravel-mongo-auto-sync.use_background_sync', $background);
+        $drain = function () use ($background) {
+            if ($background) {
+                Queue::pushed(SyncTargetJob::class)->each(fn (SyncTargetJob $job) => $job->handle());
+            }
+        };
+        if ($background) {
+            Queue::fake();
+        }
+
+        livewire(ListCategories::class)->callAction(TestAction::make('delete')->table($this->news))->assertNotified('Deleted');
+        $drain();
+
+        $expected = ['linked' => null, 'unrelated categories' => [], 'reassigned' => $techPrimary, 'unrelated' => $techPrimary];
+        expect(reverseLinks($linked, $reassigned, $unrelated))->toEqual($expected)
+            ->and(rawDocument('categories', $this->news->getKey()))->toBeNull()
+            ->and((int) (string) rawDocument('articles', $linked->getKey())['updated_at'])->toBeGreaterThan((int) (string) $touched)
+            ->and(journal())->toBe([])
+            ->and($captured['attributes']['primary_articles'])->toHaveCount(2);
+
+        // the same journaled cleanup runs again, from the maintenance command
+        $database->selectCollection(PendingDeletion::COLLECTION)->insertOne(['status' => 'failed', 'source_deleted' => true, 'lease_until' => null, 'error' => 'replayed'] + (array) $captured);
+        if ($background) {
+            Queue::fake();
+        }
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('finished')->assertSuccessful();
+        $drain();
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('No pending deletion')->assertSuccessful();
+
+        expect(reverseLinks($linked, $reassigned, $unrelated))->toEqual($expected)->and(journal())->toBe([]);
+    })->with(['synchronous' => false, 'queued' => true]);
+
+    it('deletes a projected article row with its complete stored snapshot', function (bool $background) {
+        $article = linkedArticle('Projected row', [$this->news], $this->tech, comments: 1);
+        $bystander = linkedArticle('Bystander', [$this->news], $this->tech, comments: 1);
+        ArticleResource::$scope = fn ($query) => $query->select(['id', 'title']);
+        $row = ArticleResource::getEloquentQuery()->whereKey($article->getKey())->sole();
+        expect($row->getAttributes())->not->toHaveKey('categories')->not->toHaveKey('primary_category');
+        config()->set('laravel-mongo-auto-sync.use_background_sync', $background);
+        if ($background) {
+            Queue::fake();
+        }
+
+        livewire(ListArticles::class)->callAction(TestAction::make('delete')->table($row))->assertNotified('Deleted');
+        if ($background) {
+            Queue::pushed(SyncTargetJob::class)->each(fn (SyncTargetJob $job) => $job->handle());
+        }
+
+        expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])
+            ->and(traces($bystander))->toBe(['article' => true, 'comments' => 1, 'copies' => ['news.articles', 'tech.primary_articles']])
+            ->and(rawDocument('categories', $this->news->getKey())['name'])->toBe('News')
+            ->and(rawDocument('categories', $this->tech->getKey())['name'])->toBe('Tech')
+            ->and(journal())->toBe([]);
+    })->with(['synchronous' => false, 'queued' => true]);
+
+    it('recovers an interrupted deletion of a projected article row from its complete snapshot', function () {
+        $article = linkedArticle('Projected interrupted', [$this->news], $this->tech, comments: 2);
+        ArticleResource::$scope = fn ($query) => $query->select(['id', 'title']);
+        $row = ArticleResource::getEloquentQuery()->whereKey($article->getKey())->sole();
+        Comment::deleting(fn (Comment $comment) => $comment->body === 'Projected interrupted 2' ? throw new RuntimeException('worker stopped') : null);
+
+        expect(fn () => livewire(ListArticles::class)->callAction(TestAction::make('delete')->table($row)))
+            ->toThrow(RuntimeException::class, 'worker stopped');
+        $entry = rawEntry();
+        expect($entry['status'])->toBe('failed')
+            ->and(array_map('strval', array_column($entry['attributes']['categories'], 'ref_id')))->toBe([(string) $this->news->getKey()])
+            ->and((string) $entry['attributes']['primary_category']['ref_id'])->toBe((string) $this->tech->getKey());
+
+        restartApplication();
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('finished')->assertSuccessful();
+
+        expect(traces($article))->toBe(['article' => false, 'comments' => 0, 'copies' => []])->and(journal())->toBe([]);
+    });
+
+    it('recognises a source that is already gone instead of journaling a projection', function () {
+        $article = linkedArticle('Gone', [$this->news], $this->tech, comments: 1);
+        ArticleResource::$scope = fn ($query) => $query->select(['id', 'title']);
+        $row = ArticleResource::getEloquentQuery()->whereKey($article->getKey())->sole();
+        DB::connection('mongodb')->getDatabase()->selectCollection('articles')->deleteOne(['_id' => $row->getAttributes()['id']]);
+
+        expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->delete($row))->toThrow(ModelNotFoundException::class)
+            ->and(journal())->toBe([])
+            ->and(traces($article))->toBe(['article' => false, 'comments' => 1, 'copies' => ['news.articles', 'tech.primary_articles']]);
+    });
+
+    it('refuses a Resource query of another collection before journaling a deletion', function () {
+        $article = linkedArticle('Live', [$this->news], $this->tech, comments: 1);
+        $key = $article->getAttributes()['id'];
+        DB::connection('mongodb')->getDatabase()->selectCollection('archived_articles')->insertOne(['_id' => $key, 'title' => 'Archived', 'status' => 'draft']);
+        ArticleResource::$scope = fn ($query) => $query->from('archived_articles');
+        $row = ArticleResource::getEloquentQuery()->whereKey($key)->sole();
+        expect($row->title)->toBe('Archived');
+
+        expect(fn () => MongoAutoSyncDriver::forResource(ArticleResource::class)->delete($row))
+            ->toThrow(AutoSyncConfigurationException::class, 'must query the collection [articles]')
+            ->and(traces($article))->toBe(['article' => true, 'comments' => 1, 'copies' => ['news.articles', 'tech.primary_articles']])
+            ->and(journal())->toBe([]);
+    });
+
+    it('keeps the snapshot of a deletion that stopped before its confirmation when the key is reused', function (bool $veto, bool $background) {
+        $original = linkedArticle('Original', [$this->news], $this->news, comments: 1);
+        $key = $original->getAttributes()['id'];
+        // the deletion journaled the record, deleted it and stopped before confirming it
+        PendingDeletion::open(Article::query()->whereKey($key)->sole(), ArticleResource::class);
+        DB::connection('mongodb')->getDatabase()->selectCollection('articles')->deleteOne(['_id' => $key]);
+        $this->travel(PendingDeletion::DEFAULT_LEASE_SECONDS + 1)->seconds();
+
+        restartApplication();
+        DB::connection('mongodb')->getDatabase()->selectCollection('articles')->insertOne(['_id' => $key, 'title' => 'Replacement', 'status' => 'draft']);
+        $replacement = Article::query()->whereKey($key)->sole();
+        MongoAutoSyncDriver::forResource(ArticleResource::class)->update($replacement, ['categories' => [(string) $this->tech->getKey()], 'primary_category' => (string) $this->tech->getKey()]);
+        expect(traces($original)['copies'])->toBe(['news.articles', 'news.primary_articles', 'tech.articles', 'tech.primary_articles']);
+
+        // recovery cannot tell a replacement from a record it never deleted: it removes nothing
+        $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('not deleted')->assertSuccessful();
+        expect(rawDocument('articles', $key)['title'])->toBe('Replacement')
+            ->and(traces($original)['copies'])->toBe(['news.articles', 'news.primary_articles', 'tech.articles', 'tech.primary_articles']);
+
+        if ($veto) {
+            Article::deleting(fn () => false);
+        }
+        config()->set('laravel-mongo-auto-sync.use_background_sync', $background);
+        if ($background) {
+            Queue::fake();
+        }
+        livewire(ListArticles::class)->callAction(TestAction::make('delete')->table(Article::query()->whereKey($key)->sole()));
+        if ($background) {
+            Queue::pushed(SyncTargetJob::class)->each(fn (SyncTargetJob $job) => $job->handle());
+        }
+
+        if ($veto) {
+            $entry = rawEntry();
+            expect($entry['status'])->toBe('not deleted')
+                ->and(array_column($entry['superseded'], 'attributes')[0]['title'])->toBe('Original')
+                ->and(traces($original)['copies'])->toBe(['news.articles', 'news.primary_articles', 'tech.articles', 'tech.primary_articles']);
+
+            // forgetting the entry would also drop the only evidence of the first generation
+            $this->travel(PendingDeletion::DEFAULT_LEASE_SECONDS + 1)->seconds();
+            $this->artisan('filament-mongodb:resume-deletions', ['--forget-not-deleted' => true])->expectsOutputToContain('key is in use')->assertFailed();
+            $this->artisan('filament-mongodb:resume-deletions')->expectsOutputToContain('not deleted')->assertSuccessful();
+            expect(rawEntry()['status'])->toBe('not deleted')
+                ->and(array_column(rawEntry()['superseded'], 'attributes')[0]['title'])->toBe('Original');
+
+            return;
+        }
+        // both generations are gone: the copies of the original and of the replacement are removed
+        expect(traces($original))->toBe(['article' => false, 'comments' => 0, 'copies' => []])->and(journal())->toBe([]);
+    })->with(['replacement deleted' => false, 'deletion of the replacement vetoed' => true])->with(['synchronous' => false, 'queued' => true]);
+});
