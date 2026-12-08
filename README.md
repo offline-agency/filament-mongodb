@@ -3,7 +3,7 @@
 Build Filament 5 panels on MongoDB. Use ordinary Eloquent resources, or let selected resources keep embedded copies in sync through [laravel-mongo-auto-sync](https://github.com/offline-agency/laravel-mongo-auto-sync).
 
 [![View continuous integration results for main](https://github.com/offline-agency/filament-mongodb/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/offline-agency/filament-mongodb/actions/workflows/ci.yml?query=branch%3Amain)
-[![Total downloads of the GitHub releases](https://img.shields.io/github/downloads/offline-agency/filament-mongodb/total)](https://github.com/offline-agency/filament-mongodb/releases)
+[![Total downloads on Packagist](https://img.shields.io/packagist/dt/offline-agency/filament-mongodb)](https://packagist.org/packages/offline-agency/filament-mongodb)
 [![View automated release runs](https://github.com/offline-agency/filament-mongodb/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/offline-agency/filament-mongodb/actions/workflows/release.yml)
 [![Pest 5 parallel tests](https://img.shields.io/badge/Pest_5-parallel-24445c)](docs/development.md)
 [![Required source line coverage is 100 percent](https://img.shields.io/badge/coverage_gate-100%25-24445c)](scripts/verify-coverage.php)
