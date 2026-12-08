@@ -21,7 +21,7 @@ You can mix both in the same panel.
 
 | Component | Version |
 | --- | --- |
-| PHP | 8.4 or 8.5 |
+| PHP | 8.4, 8.5 or 8.6 (8.6 is tested with Laravel 13) |
 | Laravel | 12 or 13 |
 | Filament | 5.12.1 or later |
 | MongoDB | Server 8.0, `mongodb/laravel-mongodb` 5.x |

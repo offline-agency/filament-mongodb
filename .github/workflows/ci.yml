@@ -48,8 +48,12 @@ jobs:
       fail-fast: false
       matrix:
         # Auto Sync (dev-develop) requires PHP ^8.4 and Laravel ^12.69 | ^13.30
-        php: ['8.4', '8.5']
+        php: ['8.4', '8.5', '8.6']
         laravel: ['12', '13']
+        # Laravel 12 runs on Pest 4, whose paratest (<= 7.24, PHPUnit 12) stops at PHP 8.5
+        exclude:
+          - php: '8.6'
+            laravel: '12'
         include:
           - laravel: '12'
             testbench: '^10.0'
