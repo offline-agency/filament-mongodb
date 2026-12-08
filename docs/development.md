@@ -4,7 +4,7 @@
 
 | Component | Versions used by CI |
 | --- | --- |
-| PHP | 8.4 and 8.5 for package tests, 8.6 for the blog consumer |
+| PHP | 8.4, 8.5 and 8.6 for package tests (8.6 with Laravel 13 only: Pest 4, used for Laravel 12, stops at PHP 8.5), 8.6 for the blog consumer |
 | Laravel and Pest | Laravel 13 with Pest 5 in parallel. Laravel 12 uses Pest 4 because of its Testbench dependencies. |
 | Filament | 5.12.1 minimum. The standard consumer also tests the latest 5.x. |
 | MongoDB | Server 8.0, PHP extension 2.5, `mongodb/laravel-mongodb` 5.12.2 |
@@ -34,6 +34,8 @@ To run coverage with the repository's [PHP image with PCOV](../docker/php.Docker
 docker build -t filament-mongodb-php -f docker/php.Dockerfile docker
 docker run --rm -v "$PWD":/app -e MONGODB_URI=mongodb://host.docker.internal:27017 filament-mongodb-php composer test:coverage
 ```
+
+For PHP 8.6, build with `--build-arg PHP_VERSION=8.6` and run `composer test`. That image has no PCOV, which does not build on PHP 8.6 yet; coverage runs on 8.5.
 
 ## Consumer applications
 
