@@ -444,12 +444,10 @@ final class GitRemote implements Remote
         }
 
         @mkdir($this->releases, recursive: true);
-        $handle = @fopen("{$this->releases}/{$tag}.json", 'x'); // atomic: fails when the release exists
-        if ($handle === false) {
-            return;
-        }
-        fwrite($handle, (string) json_encode(['tag' => $tag, 'notes' => $notes, 'assets' => new \stdClass], JSON_PRETTY_PRINT));
-        fclose($handle);
+        $temporary = $this->temporaryRelease($tag, ['tag' => $tag, 'notes' => $notes, 'assets' => new \stdClass]);
+        // atomic and complete: link() fails when the release exists, and a reader never sees a partial file
+        @link($temporary, "{$this->releases}/{$tag}.json");
+        unlink($temporary);
     }
 
     public function uploadAsset(string $tag, string $path): void
@@ -461,7 +459,17 @@ final class GitRemote implements Remote
         $file = "{$this->releases}/{$tag}.json";
         $release = json_decode((string) file_get_contents($file), true);
         $release['assets'][basename($path)] = file_get_contents($path);
-        file_put_contents($file, json_encode($release, JSON_PRETTY_PRINT));
+        // replaced atomically: a concurrent reader sees the release before or after the upload
+        rename($this->temporaryRelease($tag, $release), $file);
+    }
+
+    /** @param array<string, mixed> $release */
+    private function temporaryRelease(string $tag, array $release): string
+    {
+        $temporary = "{$this->releases}/.{$tag}.".bin2hex(random_bytes(6)).'.json';
+        file_put_contents($temporary, (string) json_encode($release, JSON_PRETTY_PRINT));
+
+        return $temporary;
     }
 
     public function pullRequestFor(string $sha): ?array
